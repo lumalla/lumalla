@@ -1,5 +1,6 @@
 //! Descriptor set layout and management
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use anyhow::Context;
@@ -106,17 +107,16 @@ impl DescriptorPool {
         })
     }
 
-    pub fn allocate_sampler_set(
+    fn allocate_set(
         self: &Rc<Self>,
         layout: &Rc<DescriptorSetLayout>,
-    ) -> anyhow::Result<DescriptorSet> {
+    ) -> Result<DescriptorSet, vk::Result> {
         let layouts = [layout.handle()];
         let allocate_info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(self.handle)
             .set_layouts(&layouts);
 
-        let sets = unsafe { self.device.allocate_descriptor_sets(&allocate_info) }
-            .context("Failed to allocate descriptor set")?;
+        let sets = unsafe { self.device.allocate_descriptor_sets(&allocate_info) }?;
         Ok(DescriptorSet {
             handle: sets[0],
             pool: Rc::clone(self),
@@ -126,6 +126,62 @@ impl DescriptorPool {
 
     pub fn handle(&self) -> vk::DescriptorPool {
         self.handle
+    }
+}
+
+/// Allocates sampler descriptor sets, adding a pool whenever the existing ones are full.
+pub struct DescriptorAllocator {
+    pools: RefCell<Vec<Rc<DescriptorPool>>>,
+    sets_per_pool: u32,
+}
+
+impl DescriptorAllocator {
+    pub fn new(sets_per_pool: u32) -> Self {
+        Self {
+            pools: RefCell::new(Vec::new()),
+            sets_per_pool,
+        }
+    }
+
+    pub fn allocate_sampler_set(
+        &self,
+        device: &Device,
+        layout: &Rc<DescriptorSetLayout>,
+    ) -> anyhow::Result<DescriptorSet> {
+        let mut pools = self.pools.borrow_mut();
+        // A pool referenced only from here has no live sets. Keep one such pool so
+        // allocation at the boundary does not create and destroy pools repeatedly.
+        let mut kept_empty = false;
+        pools.retain(|pool| {
+            if Rc::strong_count(pool) > 1 {
+                true
+            } else {
+                !std::mem::replace(&mut kept_empty, true)
+            }
+        });
+
+        for pool in pools.iter().rev() {
+            match pool.allocate_set(layout) {
+                Ok(set) => return Ok(set),
+                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {}
+                Err(error) => return Err(error).context("Failed to allocate descriptor set"),
+            }
+        }
+
+        let pool = Rc::new(DescriptorPool::new_combined_image_sampler(
+            device,
+            self.sets_per_pool,
+        )?);
+        debug!(
+            "Added descriptor pool #{} ({} sets each)",
+            pools.len() + 1,
+            self.sets_per_pool
+        );
+        let set = pool
+            .allocate_set(layout)
+            .context("Failed to allocate descriptor set from a new pool")?;
+        pools.push(pool);
+        Ok(set)
     }
 }
 
@@ -163,5 +219,29 @@ impl Drop for DescriptorSet {
         } {
             warn!("Failed to free descriptor set: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vulkan::VulkanContext;
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU"]
+    fn hardware_allocator_adds_pools_and_drops_empty_ones() {
+        let vulkan = VulkanContext::new(None).unwrap();
+        let device = vulkan.device();
+        let layout = Rc::new(DescriptorSetLayout::new_texture_sampler(device).unwrap());
+        let allocator = DescriptorAllocator::new(2);
+
+        let sets: Vec<_> = (0..5)
+            .map(|_| allocator.allocate_sampler_set(device, &layout).unwrap())
+            .collect();
+        assert_eq!(allocator.pools.borrow().len(), 3);
+
+        drop(sets);
+        let _set = allocator.allocate_sampler_set(device, &layout).unwrap();
+        assert_eq!(allocator.pools.borrow().len(), 1);
     }
 }

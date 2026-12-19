@@ -20,17 +20,16 @@ const WL_SHM_FORMAT_XRGB8888: u32 = 1;
 const WL_SHM_FORMAT_ARGB8888: u32 = 0;
 
 use super::{
-    CommandBufferRecorder, DescriptorPool, DescriptorSet, DescriptorSetLayout, Device, DeviceRef,
+    CommandBufferRecorder, DescriptorAllocator, DescriptorSet, DescriptorSetLayout, Device, DeviceRef,
     DmaBufImage,
     Fence,
     Framebuffer, GraphicsPipeline, GraphicsPipelineBuilder, Image, RenderPass,
     Sampler, ShaderModule, StagingBuffer, VulkanContext, drm_fourcc_to_vulkan,
 };
 
-/// Soft cap on cached surface textures. Each texture owns two descriptor sets
-/// (nearest + linear), so the pool is sized for `2 * MAX_SURFACE_TEXTURES`.
-const MAX_SURFACE_TEXTURES: u32 = 320;
-const MAX_DESCRIPTOR_SETS: u32 = MAX_SURFACE_TEXTURES * 2;
+/// Descriptor sets per pool; each texture owns two (nearest + linear), and further
+/// pools are added as needed.
+const DESCRIPTOR_SETS_PER_POOL: u32 = 640;
 const CURSOR_TEXTURE_KEY: (u32, u32) = (u32::MAX, u32::MAX);
 /// Synthetic owner id for guide label textures (`surface_id` = guide index).
 const GUIDE_LABEL_OWNER: u32 = u32::MAX - 1;
@@ -358,7 +357,7 @@ pub struct GpuCompositor {
     /// Allocated [`DescriptorSet`]s hold shares of the pool and layout, so cached
     /// textures may outlive the compositor.
     descriptor_layout: Rc<DescriptorSetLayout>,
-    pub(crate) descriptor_pool: Rc<DescriptorPool>,
+    descriptors: DescriptorAllocator,
     sampler: Sampler,
     /// Used when compositing a downscaled screencast so text stays readable.
     sampler_linear: Sampler,
@@ -388,8 +387,7 @@ impl GpuCompositor {
         let solid_vert_shader = ShaderModule::from_spirv(device, &solid_vert_spv)?;
         let solid_frag_shader = ShaderModule::from_spirv(device, &solid_frag_spv)?;
         let descriptor_layout = DescriptorSetLayout::new_texture_sampler(device)?;
-        let descriptor_pool =
-            DescriptorPool::new_combined_image_sampler(device, MAX_DESCRIPTOR_SETS)?;
+        let descriptors = DescriptorAllocator::new(DESCRIPTOR_SETS_PER_POOL);
         let sampler = Sampler::new_nearest(device)?;
         let sampler_linear = Sampler::new_linear(device)?;
 
@@ -425,7 +423,7 @@ impl GpuCompositor {
             _solid_vert_shader: solid_vert_shader,
             _solid_frag_shader: solid_frag_shader,
             descriptor_layout: Rc::new(descriptor_layout),
-            descriptor_pool: Rc::new(descriptor_pool),
+            descriptors,
             sampler,
             sampler_linear,
         })
@@ -936,25 +934,14 @@ impl SurfaceTextureCache {
             .is_some_and(|tex| tex.buffer_id != frame.buffer_id);
 
         if needs_create {
-            let image = vulkan.create_sampled_image(width, height)?;
-            let (descriptor_set, descriptor_set_linear) =
-                alloc_texture_descriptors(vulkan.device(), compositor, image.view())?;
-            self.replace_texture(
-                key,
-                SurfaceTexture {
-                    backing: TextureBacking::Shm(image),
-                    descriptor_set,
-                    descriptor_set_linear,
-                    wl_format: frame.format,
-                    uploaded: false,
-                    buffer_id: frame.buffer_id,
-                    dmabuf_modifier: 0,
-                    dmabuf_stride: 0,
-                    dmabuf_offset: 0,
-                    dmabuf_width: 0,
-                    dmabuf_height: 0,
-                },
-            );
+            match new_shm_texture(vulkan, compositor, width, height, frame.format, frame.buffer_id)
+            {
+                Ok(texture) => self.replace_texture(key, texture),
+                Err(error) => {
+                    self.skip_surface(key, error);
+                    return Ok(());
+                }
+            }
         }
 
         let texture = self
@@ -1026,9 +1013,6 @@ impl SurfaceTextureCache {
         frame: &SurfaceFrame,
         dmabuf: &DmabufAttachment,
     ) -> anyhow::Result<()> {
-        let width = frame.width as u32;
-        let height = frame.height as u32;
-        let stride = frame.stride as u32;
         let buf_key = (key.0, dmabuf.buffer_id);
 
         let currently_bound = self.textures.get(&key).is_some_and(|tex| {
@@ -1073,42 +1057,30 @@ impl SurfaceTextureCache {
             self.retire(cached);
         }
 
-        let format = drm_fourcc_to_vulkan(dmabuf.drm_fourcc)
-            .with_context(|| format!("Unsupported DRM fourcc {:#x}", dmabuf.drm_fourcc))?;
-        let import_fd = dup_fd(dmabuf.fd.as_raw_fd())?;
-        let imported = DmaBufImage::import_from_dma_buf(
-            vulkan.device(),
-            vulkan.physical_device(),
-            import_fd,
-            width,
-            height,
-            format,
-            dmabuf.modifier,
-            dmabuf.offset as u64,
-            stride,
-        )?;
-        self.acquire_dmabuf_image(vulkan, batch, imported.image())?;
-
-        let (descriptor_set, descriptor_set_linear) =
-            alloc_texture_descriptors(vulkan.device(), compositor, imported.view())?;
-
-        self.replace_texture(
-            key,
-            SurfaceTexture {
-                backing: TextureBacking::Dmabuf(imported),
-                descriptor_set,
-                descriptor_set_linear,
-                wl_format: frame.format,
-                uploaded: true,
-                buffer_id: dmabuf.buffer_id,
-                dmabuf_modifier: dmabuf.modifier,
-                dmabuf_stride: stride,
-                dmabuf_offset: dmabuf.offset,
-                dmabuf_width: width,
-                dmabuf_height: height,
-            },
-        );
+        let texture = match new_dmabuf_texture(vulkan, compositor, frame, dmabuf) {
+            Ok(texture) => texture,
+            Err(error) => {
+                self.skip_surface(key, error);
+                return Ok(());
+            }
+        };
+        let image = match &texture.backing {
+            TextureBacking::Dmabuf(image) => image.image(),
+            TextureBacking::Shm(_) => anyhow::bail!("Expected DMA-BUF backing"),
+        };
+        self.replace_texture(key, texture);
+        self.acquire_dmabuf_image(vulkan, batch, image)?;
         Ok(())
+    }
+
+    /// Drops `key`'s texture after its replacement could not be created, so the
+    /// surface is left out of compositing instead of failing the whole frame. It is
+    /// retried on its next commit or the next full redraw.
+    fn skip_surface(&mut self, key: (u32, u32), error: anyhow::Error) {
+        log::warn!("Skipping surface {key:?}: failed to create its texture: {error:#}");
+        if let Some(old) = self.textures.remove(&key) {
+            self.retire(old);
+        }
     }
 
     fn sync_shm_pixels(
@@ -1141,25 +1113,13 @@ impl SurfaceTextureCache {
         }
 
         if needs_create {
-            let image = vulkan.create_sampled_image(width, height)?;
-            let (descriptor_set, descriptor_set_linear) =
-                alloc_texture_descriptors(vulkan.device(), compositor, image.view())?;
-            self.replace_texture(
-                key,
-                SurfaceTexture {
-                    backing: TextureBacking::Shm(image),
-                    descriptor_set,
-                    descriptor_set_linear,
-                    wl_format,
-                    uploaded: false,
-                    buffer_id,
-                    dmabuf_modifier: 0,
-                    dmabuf_stride: 0,
-                    dmabuf_offset: 0,
-                    dmabuf_width: 0,
-                    dmabuf_height: 0,
-                },
-            );
+            match new_shm_texture(vulkan, compositor, width, height, wl_format, buffer_id) {
+                Ok(texture) => self.replace_texture(key, texture),
+                Err(error) => {
+                    self.skip_surface(key, error);
+                    return Ok(());
+                }
+            }
         }
 
         let texture = self
@@ -1228,8 +1188,10 @@ impl SurfaceTextureCache {
             width.saturating_mul(4),
             WL_SHM_FORMAT_ARGB8888,
         )?;
-        self.guide_label_uploaded
-            .insert(guide_index, content_key.clone());
+        if self.textures.contains_key(&key) {
+            self.guide_label_uploaded
+                .insert(guide_index, content_key.clone());
+        }
         Ok(())
     }
 
@@ -2740,17 +2702,83 @@ fn record_bgra_texture_upload(
     Ok(())
 }
 
+fn new_shm_texture(
+    vulkan: &mut VulkanContext,
+    compositor: &GpuCompositor,
+    width: u32,
+    height: u32,
+    wl_format: u32,
+    buffer_id: u32,
+) -> anyhow::Result<SurfaceTexture> {
+    let image = vulkan.create_sampled_image(width, height)?;
+    let (descriptor_set, descriptor_set_linear) =
+        alloc_texture_descriptors(vulkan.device(), compositor, image.view())?;
+    Ok(SurfaceTexture {
+        backing: TextureBacking::Shm(image),
+        descriptor_set,
+        descriptor_set_linear,
+        wl_format,
+        uploaded: false,
+        buffer_id,
+        dmabuf_modifier: 0,
+        dmabuf_stride: 0,
+        dmabuf_offset: 0,
+        dmabuf_width: 0,
+        dmabuf_height: 0,
+    })
+}
+
+fn new_dmabuf_texture(
+    vulkan: &VulkanContext,
+    compositor: &GpuCompositor,
+    frame: &SurfaceFrame,
+    dmabuf: &DmabufAttachment,
+) -> anyhow::Result<SurfaceTexture> {
+    let width = frame.width as u32;
+    let height = frame.height as u32;
+    let stride = frame.stride as u32;
+    let format = drm_fourcc_to_vulkan(dmabuf.drm_fourcc)
+        .with_context(|| format!("Unsupported DRM fourcc {:#x}", dmabuf.drm_fourcc))?;
+    let import_fd = dup_fd(dmabuf.fd.as_raw_fd())?;
+    let imported = DmaBufImage::import_from_dma_buf(
+        vulkan.device(),
+        vulkan.physical_device(),
+        import_fd,
+        width,
+        height,
+        format,
+        dmabuf.modifier,
+        dmabuf.offset as u64,
+        stride,
+    )?;
+    let (descriptor_set, descriptor_set_linear) =
+        alloc_texture_descriptors(vulkan.device(), compositor, imported.view())?;
+    Ok(SurfaceTexture {
+        backing: TextureBacking::Dmabuf(imported),
+        descriptor_set,
+        descriptor_set_linear,
+        wl_format: frame.format,
+        uploaded: true,
+        buffer_id: dmabuf.buffer_id,
+        dmabuf_modifier: dmabuf.modifier,
+        dmabuf_stride: stride,
+        dmabuf_offset: dmabuf.offset,
+        dmabuf_width: width,
+        dmabuf_height: height,
+    })
+}
+
 fn alloc_texture_descriptors(
     device: &Device,
     compositor: &GpuCompositor,
     image_view: vk::ImageView,
 ) -> anyhow::Result<(DescriptorSet, DescriptorSet)> {
     let nearest = compositor
-        .descriptor_pool
-        .allocate_sampler_set(&compositor.descriptor_layout)?;
+        .descriptors
+        .allocate_sampler_set(device, &compositor.descriptor_layout)?;
     let linear = compositor
-        .descriptor_pool
-        .allocate_sampler_set(&compositor.descriptor_layout)?;
+        .descriptors
+        .allocate_sampler_set(device, &compositor.descriptor_layout)?;
     write_texture_descriptor(
         device,
         nearest.handle(),

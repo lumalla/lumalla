@@ -25,7 +25,7 @@ mod upload;
 
 pub use clear::clear_framebuffer_to_color;
 pub use command::{CommandBufferRecorder, CommandPool};
-pub use descriptor::{DescriptorPool, DescriptorSet, DescriptorSetLayout};
+pub use descriptor::{DescriptorAllocator, DescriptorPool, DescriptorSet, DescriptorSetLayout};
 pub use device::Device;
 pub use dma_buf::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
