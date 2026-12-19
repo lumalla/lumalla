@@ -159,10 +159,14 @@ pub fn upload_bgra_regions_from_backing(
         .wait_default()
         .context("Timed out waiting for SHM upload to complete")
     {
-        // Do not release staging memory while submitted work may still reference it.
-        let _ = vulkan.device().wait_idle();
-        vulkan.release_command_buffers([command_buffer]);
-        vulkan.release_staging_many([staging]);
+        if fence.work_finished_after_failed_wait(&error) {
+            vulkan.release_command_buffers([command_buffer]);
+            vulkan.release_staging_many([staging]);
+        } else {
+            log::error!("SHM upload did not finish and the device is not idle; leaking its resources");
+            std::mem::forget(fence);
+            std::mem::forget(staging);
+        }
         return Err(error);
     }
     vulkan.release_command_buffers([command_buffer]);

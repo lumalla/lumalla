@@ -80,9 +80,22 @@ impl Fence {
         self.handle
     }
 
-    /// Underlying ash device (for emergency `device_wait_idle` from Drop paths).
-    pub(crate) fn device_handle(&self) -> &ash::Device {
-        &self.device
+    /// After a failed wait, waits for the device to go idle and reports whether the
+    /// GPU is done with the fenced work, either because it finished or because the
+    /// device is lost and will never run it.
+    ///
+    /// When this returns `false`, nothing the work references (including this
+    /// fence) may be freed.
+    pub(crate) fn work_finished_after_failed_wait(&self, error: &anyhow::Error) -> bool {
+        if crate::gpu_error::classify_gpu_error(error)
+            == crate::gpu_error::PresentFailureClass::DeviceLost
+        {
+            return true;
+        }
+        matches!(
+            unsafe { self.device.device_wait_idle() },
+            Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST)
+        )
     }
 }
 

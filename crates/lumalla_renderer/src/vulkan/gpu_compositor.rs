@@ -253,6 +253,19 @@ impl PendingGpuSubmit {
         let _ = self.fence.take();
     }
 
+    /// Leaks everything this submit holds because the GPU may still be using it.
+    ///
+    /// The epoch is leaked too, so textures and DMA-BUFs sampled by this work
+    /// are never retired or released.
+    fn leak_in_flight(&mut self, fence: Fence) {
+        log::error!("GPU work did not finish and the device is not idle; leaking its resources");
+        mem::forget(fence);
+        mem::forget(mem::take(&mut self.command_buffers));
+        mem::forget(mem::take(&mut self.staging));
+        mem::forget(mem::take(&mut self.retained));
+        mem::forget(self.texture_epoch.take());
+    }
+
     /// Blocks until GPU work finishes and recycles command buffers / staging.
     pub fn wait(mut self, vulkan: &mut VulkanContext) -> anyhow::Result<()> {
         if let Some(fence) = self.fence.take() {
@@ -260,13 +273,11 @@ impl PendingGpuSubmit {
                 .wait_default()
                 .context("Timed out waiting for GPU frame work")
             {
-                // Skip wait_idle when the device is already lost — it only spam-fails.
-                if crate::gpu_error::classify_gpu_error(&error)
-                    != crate::gpu_error::PresentFailureClass::DeviceLost
-                {
-                    let _ = unsafe { fence.device_handle().device_wait_idle() };
+                if fence.work_finished_after_failed_wait(&error) {
+                    self.release_resources(vulkan);
+                } else {
+                    self.leak_in_flight(fence);
                 }
-                self.release_resources(vulkan);
                 return Err(error);
             }
         }
@@ -300,15 +311,11 @@ impl Drop for PendingGpuSubmit {
         // Staging buffers, retained images/framebuffers, the texture epoch and the
         // fence must outlive GPU use; the remaining fields drop after this body,
         // i.e. after the fence wait.
-        if let Some(fence) = self.fence.take() {
-            if let Err(err) = fence.wait_default() {
-                // Avoid wait_idle spam when the device is already gone.
-                if crate::gpu_error::classify_gpu_error(&err)
-                    != crate::gpu_error::PresentFailureClass::DeviceLost
-                {
-                    let _ = unsafe { fence.device_handle().device_wait_idle() };
-                }
-            }
+        if let Some(fence) = self.fence.take()
+            && let Err(error) = fence.wait_default()
+            && !fence.work_finished_after_failed_wait(&error)
+        {
+            self.leak_in_flight(fence);
         }
         self.staging.clear();
         // Command buffers cannot be returned without VulkanContext; leak rather

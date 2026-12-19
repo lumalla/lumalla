@@ -123,7 +123,13 @@ pub fn download_bgra_region(
         return Err(error);
     }
 
-    let fence = Fence::new(device, false).context("Failed to create download fence")?;
+    let fence = match Fence::new(device, false) {
+        Ok(fence) => fence,
+        Err(error) => {
+            command_pool.free_command_buffers(device, &[command_buffer]);
+            return Err(error).context("Failed to create download fence");
+        }
+    };
     if let Err(error) = device.submit_graphics(&[command_buffer], &[], &[], &[], fence.handle()) {
         command_pool.free_command_buffers(device, &[command_buffer]);
         return Err(error).context("Failed to submit image download");
@@ -132,8 +138,15 @@ pub fn download_bgra_region(
         .wait_default()
         .context("Timed out waiting for image download")
     {
-        let _ = device.wait_idle();
-        command_pool.free_command_buffers(device, &[command_buffer]);
+        if fence.work_finished_after_failed_wait(&error) {
+            command_pool.free_command_buffers(device, &[command_buffer]);
+        } else {
+            log::error!(
+                "Image download did not finish and the device is not idle; leaking its resources"
+            );
+            std::mem::forget(fence);
+            std::mem::forget(staging);
+        }
         return Err(error);
     }
     command_pool.free_command_buffers(device, &[command_buffer]);
