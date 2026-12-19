@@ -178,8 +178,6 @@ enum DmaSlotState {
     WithPw,
     /// Dequeued; waiting for the main thread to blit.
     NeedsBlit,
-    /// Blit done; waiting to be queued to PipeWire.
-    Ready,
 }
 
 struct DmaSlot {

@@ -317,6 +317,7 @@ impl SurfaceManager {
     ///
     /// Returns `(origin_x, origin_y, width, height)`, or `None` if the tree is empty
     /// or has no committed content.
+    #[cfg(test)]
     pub fn surface_tree_bounds(
         &self,
         client_id: ClientId,
@@ -430,6 +431,7 @@ impl SurfaceManager {
     }
 
     /// Geometry hit-test for a client: top-most mapped surface containing (x, y).
+    #[cfg(test)]
     pub fn pointer_target(&self, client_id: ClientId, x: f64, y: f64) -> Option<ObjectId> {
         self.hit_test(Some(client_id), x, y)
             .filter(|(owner, _)| *owner == client_id)
@@ -680,12 +682,6 @@ impl SurfaceManager {
             surface.xdg_map_ready = false;
         }
         Ok(())
-    }
-
-    pub fn surface_role_is_layer(&self, client_id: ClientId, surface_id: ObjectId) -> bool {
-        self.surfaces
-            .get(&(client_id, surface_id))
-            .is_some_and(|surface| matches!(surface.role, Some(Role::Layer(_))))
     }
 
     /// True when the surface (or an ancestor via role_parent) is a layer-shell root.
@@ -1257,6 +1253,7 @@ impl SurfaceManager {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn committed_viewport(&self, client_id: ClientId, surface_id: ObjectId) -> ViewportState {
         self.surfaces
             .get(&(client_id, surface_id))

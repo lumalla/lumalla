@@ -181,15 +181,6 @@ impl LibSeat {
         Ok(())
     }
 
-    /// Dispatch seat events with a timeout in milliseconds
-    pub fn dispatch_timeout(&self, timeout_ms: i32) -> anyhow::Result<i32> {
-        let result = unsafe { bindings::libseat_dispatch(self.seat.as_ptr(), timeout_ms) };
-        if result < 0 {
-            anyhow::bail!("Failed to dispatch seat events");
-        }
-        Ok(result)
-    }
-
     /// Get the seat name
     pub fn seat_name(&self) -> anyhow::Result<String> {
         let name_ptr = unsafe { bindings::libseat_seat_name(self.seat.as_ptr()) };
@@ -198,15 +189,6 @@ impl LibSeat {
         }
         let c_str = unsafe { CStr::from_ptr(name_ptr) };
         Ok(c_str.to_string_lossy().into_owned())
-    }
-
-    /// Disable the seat
-    pub fn disable_seat(&self) -> anyhow::Result<()> {
-        let result = unsafe { bindings::libseat_disable_seat(self.seat.as_ptr()) };
-        if result < 0 {
-            anyhow::bail!("Failed to disable seat");
-        }
-        Ok(())
     }
 
     /// Open a device

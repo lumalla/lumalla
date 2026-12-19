@@ -440,6 +440,7 @@ impl ShmManager {
     }
 
     /// Full one-shot snapshot without updating per-surface backing (tests / debug).
+    #[cfg(test)]
     pub fn snapshot_buffer(
         &self,
         client_id: ClientId,

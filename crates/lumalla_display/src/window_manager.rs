@@ -562,6 +562,7 @@ impl WindowManager {
         self.matching_rule(&window.app_id, &window.title)
     }
 
+    #[cfg(test)]
     fn matching_rule_geometry(&self, app_id: &str, title: &str) -> WindowGeometryUpdate {
         self.matching_rule(app_id, title)
             .map(WindowRule::geometry)

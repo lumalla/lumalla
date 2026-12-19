@@ -239,20 +239,6 @@ impl OutputManager {
         self.outputs.values()
     }
 
-    /// Logical output bounds containing a point, or the first output as fallback.
-    pub fn work_area_for_point(&self, x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
-        let contains = |output: &&OutputInfo| {
-            x >= output.x
-                && y >= output.y
-                && x < output.x.saturating_add(output.width)
-                && y < output.y.saturating_add(output.height)
-        };
-        self.outputs()
-            .find(contains)
-            .or_else(|| self.outputs().next())
-            .map(|output| (output.x, output.y, output.width, output.height))
-    }
-
     pub fn logical_size_for_client_output(
         &self,
         client_id: ClientId,

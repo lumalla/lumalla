@@ -771,13 +771,7 @@ impl SurfaceTextureCache {
         self.textures.get(&key)
     }
 
-    fn replace_texture(
-        &mut self,
-        _device: &Device,
-        _pool: &DescriptorPool,
-        key: (u32, u32),
-        texture: SurfaceTexture,
-    ) -> anyhow::Result<()> {
+    fn replace_texture(&mut self, key: (u32, u32), texture: SurfaceTexture) {
         if let Some(old) = self.textures.remove(&key) {
             match old.backing {
                 TextureBacking::Dmabuf(_) => {
@@ -793,7 +787,6 @@ impl SurfaceTextureCache {
             }
         }
         self.textures.insert(key, texture);
-        Ok(())
     }
 
     fn trim_parked_dmabufs(&mut self, owner_id: u32) {
@@ -923,8 +916,6 @@ impl SurfaceTextureCache {
             let (descriptor_set, descriptor_set_linear) =
                 alloc_texture_descriptors(vulkan.device(), compositor, image.view())?;
             self.replace_texture(
-                vulkan.device(),
-                &compositor.descriptor_pool,
                 key,
                 SurfaceTexture {
                     backing: TextureBacking::Shm(image),
@@ -939,7 +930,7 @@ impl SurfaceTextureCache {
                     dmabuf_width: 0,
                     dmabuf_height: 0,
                 },
-            )?;
+            );
         }
 
         let texture = self
@@ -1039,11 +1030,9 @@ impl SurfaceTextureCache {
         if let Some(cached) = self.dmabuf_by_buffer.remove(&buf_key) {
             if Self::dmabuf_params_match(&cached, frame, dmabuf) {
                 self.replace_texture(
-                    vulkan.device(),
-                    &compositor.descriptor_pool,
                     key,
                     cached,
-                )?;
+                );
                 let image = {
                     let tex = self
                         .textures
@@ -1080,8 +1069,6 @@ impl SurfaceTextureCache {
             alloc_texture_descriptors(vulkan.device(), compositor, imported.view())?;
 
         self.replace_texture(
-            vulkan.device(),
-            &compositor.descriptor_pool,
             key,
             SurfaceTexture {
                 backing: TextureBacking::Dmabuf(imported),
@@ -1096,7 +1083,7 @@ impl SurfaceTextureCache {
                 dmabuf_width: width,
                 dmabuf_height: height,
             },
-        )?;
+        );
         Ok(())
     }
 
@@ -1134,8 +1121,6 @@ impl SurfaceTextureCache {
             let (descriptor_set, descriptor_set_linear) =
                 alloc_texture_descriptors(vulkan.device(), compositor, image.view())?;
             self.replace_texture(
-                vulkan.device(),
-                &compositor.descriptor_pool,
                 key,
                 SurfaceTexture {
                     backing: TextureBacking::Shm(image),
@@ -1150,7 +1135,7 @@ impl SurfaceTextureCache {
                     dmabuf_width: 0,
                     dmabuf_height: 0,
                 },
-            )?;
+            );
         }
 
         let texture = self
@@ -1225,12 +1210,7 @@ impl SurfaceTextureCache {
     }
 
     /// Drop guide-label textures (and upload tracking) for indices ≥ `live_count`.
-    pub fn prune_guide_labels(
-        &mut self,
-        _device: &Device,
-        _pool: &DescriptorPool,
-        live_count: u32,
-    ) -> anyhow::Result<()> {
+    pub fn prune_guide_labels(&mut self, live_count: u32) {
         let doomed: Vec<(u32, u32)> = self
             .textures
             .keys()
@@ -1245,7 +1225,6 @@ impl SurfaceTextureCache {
         }
         self.guide_label_uploaded
             .retain(|index, _| *index < live_count);
-        Ok(())
     }
 
     pub fn sync_scene(
@@ -2279,9 +2258,8 @@ fn map_point_through_view(view: &View, x: f32, y: f32) -> [f32; 2] {
 }
 
 fn scale_length_through_view(view: &View, length: f32) -> f32 {
-    let (sx, _, sw, _) = view.source;
+    let (_, _, sw, _) = view.source;
     let (_, _, dw, _) = view.dest;
-    let _ = sx;
     if sw <= 0 {
         return length;
     }

@@ -50,7 +50,7 @@ fn report_layer_error(ctx: &mut Ctx, object_id: ObjectId, error: LayerShellError
             ZWLR_LAYER_SHELL_V1_ERROR_ALREADY_CONSTRUCTED,
             "wl_surface has a buffer attached or committed",
         ),
-        LayerShellError::InvalidSurfaceState | LayerShellError::UnconfiguredBuffer => (
+        LayerShellError::UnconfiguredBuffer => (
             ZWLR_LAYER_SURFACE_V1_ERROR_INVALID_SURFACE_STATE,
             "provided surface state is invalid",
         ),
@@ -186,7 +186,6 @@ impl ZwlrLayerShellV1 for DisplayState {
             params.surface(),
             output_global,
             params.layer(),
-            params.namespace().to_owned(),
         ) {
             let _ = self
                 .surface_manager

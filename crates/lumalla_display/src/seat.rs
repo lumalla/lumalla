@@ -775,6 +775,7 @@ impl SeatManager {
         }
     }
 
+    #[cfg(test)]
     pub fn handle_pointer_motion(
         &mut self,
         clients: &mut ConnectedClients,
@@ -833,32 +834,6 @@ impl SeatManager {
                 seat.pointer_y += dy;
             },
             override_target,
-            arena,
-        );
-    }
-
-    pub fn handle_pointer_absolute(
-        &mut self,
-        clients: &mut ConnectedClients,
-        surface_manager: &SurfaceManager,
-        constraints: &mut PointerConstraintsManager,
-        relative_pointers: &RelativePointerManager,
-        views: &[View],
-        time_msec: u32,
-        x: f64,
-        y: f64,
-        arena: &Arena,
-    ) {
-        self.handle_pointer_absolute_with_target(
-            clients,
-            surface_manager,
-            constraints,
-            relative_pointers,
-            views,
-            time_msec,
-            x,
-            y,
-            None,
             arena,
         );
     }
@@ -1309,28 +1284,6 @@ impl SeatManager {
                 client.writer_mut().wl_touch_cancel(object_id);
             }
         }
-    }
-
-    pub fn update_pointer_focus_and_motion(
-        &mut self,
-        clients: &mut ConnectedClients,
-        surface_manager: &SurfaceManager,
-        constraints: &mut PointerConstraintsManager,
-        views: &[View],
-        time_msec: u32,
-        send_motion: bool,
-        arena: &Arena,
-    ) {
-        self.update_pointer_focus_and_motion_with_target(
-            clients,
-            surface_manager,
-            constraints,
-            views,
-            time_msec,
-            send_motion,
-            None,
-            arena,
-        );
     }
 
     pub fn update_pointer_focus_and_motion_with_target(

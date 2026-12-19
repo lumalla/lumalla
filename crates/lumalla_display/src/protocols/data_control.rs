@@ -101,7 +101,6 @@ impl ExtDataControlManagerV1 for DisplayState {
         if let Err(error) = self.data_control_manager.create_data_device(
             ctx.client_id,
             *params.id(),
-            seat,
             selection.as_ref(),
             ctx.registry,
             ctx.writer,

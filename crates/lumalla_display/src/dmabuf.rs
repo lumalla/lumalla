@@ -47,6 +47,7 @@ fn drm_fourcc_is_abgr_order(format: u32) -> bool {
     matches!(format, DRM_FORMAT_ABGR8888 | DRM_FORMAT_XBGR8888)
 }
 
+#[cfg(test)]
 fn swizzle_rb_in_place(pixels: &mut [u8], stride: usize, height: usize) {
     for row in 0..height {
         let start = row * stride;
@@ -98,6 +99,7 @@ impl std::error::Error for DmabufError {}
 type Result<T> = std::result::Result<T, DmabufError>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(test)]
 pub struct DmabufSnapshot {
     pub pixels: Vec<u8>,
     pub width: usize,
@@ -634,6 +636,7 @@ impl DmabufManager {
         )
     }
 
+    #[cfg(test)]
     pub fn snapshot_buffer(
         &self,
         client_id: ClientId,

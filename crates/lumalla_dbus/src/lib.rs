@@ -8,7 +8,7 @@ mod mutter;
 use std::{
     collections::HashMap,
     io,
-    process::{Child, Command},
+    process::Child,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicI32, Ordering},
@@ -213,6 +213,7 @@ impl DbusService {
 ///
 /// Runs after a short delay on a detached thread, and uses `--no-block`, so the
 /// compositor can finish starting without waiting on systemd.
+#[cfg(not(test))]
 fn nudge_screencast_portals_later() {
     thread::spawn(|| {
         thread::sleep(std::time::Duration::from_secs(2));
@@ -222,7 +223,7 @@ fn nudge_screencast_portals_later() {
             "xdg-desktop-portal-gnome.service",
             "xdg-desktop-portal.service",
         ] {
-            match Command::new("systemctl")
+            match std::process::Command::new("systemctl")
                 .args(["--user", "--no-block", "try-restart", unit])
                 .status()
             {

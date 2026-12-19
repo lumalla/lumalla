@@ -306,17 +306,6 @@ impl ForeignToplevelListManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::num::NonZeroU32;
-
-    use lumalla_wayland_protocol::buffer::Writer;
-
-    fn client() -> ClientId {
-        ClientId::new(NonZeroU32::new(1).unwrap())
-    }
-
-    fn oid(id: u32) -> ObjectId {
-        ObjectId::new(NonZeroU32::new(id).unwrap())
-    }
 
     #[test]
     fn ensure_window_builds_stable_identifier() {

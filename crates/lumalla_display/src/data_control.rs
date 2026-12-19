@@ -55,7 +55,6 @@ pub struct DataControlManager {
 
 #[derive(Debug)]
 struct ControlDevice {
-    seat: ObjectId,
     selection_offer: Option<ObjectId>,
     finished: bool,
 }
@@ -128,7 +127,6 @@ impl DataControlManager {
         &mut self,
         client_id: ClientId,
         id: ObjectId,
-        seat: ObjectId,
         selection: Option<&SelectionState>,
         registry: &mut Registry,
         writer: &mut Writer,
@@ -136,7 +134,6 @@ impl DataControlManager {
         self.devices.insert(
             (client_id, id),
             ControlDevice {
-                seat,
                 selection_offer: None,
                 finished: false,
             },
@@ -339,35 +336,6 @@ impl DataControlManager {
             fd.into_raw_fd(),
         );
         Ok(())
-    }
-
-    /// Mark devices bound to `seat` finished (seat destroyed / gone).
-    pub fn finish_devices_for_seat(
-        &mut self,
-        seat: ObjectId,
-        immediate_client: Option<ClientId>,
-        writer: &mut Writer,
-    ) {
-        let devices: Vec<(ClientId, ObjectId)> = self
-            .devices
-            .iter()
-            .filter(|(_, d)| d.seat == seat && !d.finished)
-            .map(|((c, id), _)| (*c, *id))
-            .collect();
-        for (client_id, device_id) in devices {
-            if let Some(device) = self.devices.get_mut(&(client_id, device_id)) {
-                device.finished = true;
-                device.selection_offer = None;
-            }
-            if immediate_client == Some(client_id) {
-                writer.ext_data_control_device_v1_finished(device_id);
-            } else {
-                self.pending_finished.push(PendingFinished {
-                    client_id,
-                    device_id,
-                });
-            }
-        }
     }
 
     pub fn remove_client(&mut self, client_id: ClientId) {
@@ -671,7 +639,6 @@ mod tests {
             .create_data_device(
                 client_id,
                 control_device,
-                seat,
                 data.selection_state(),
                 &mut registry,
                 &mut writer,
@@ -694,15 +661,14 @@ mod tests {
         let source = object(10);
         let device_a = object(11);
         let device_b = object(21);
-        let seat = object(12);
 
         control.create_data_source(client_a, source);
         control.offer(client_a, source, "text/plain").unwrap();
         control
-            .create_data_device(client_a, device_a, seat, None, &mut registry_a, &mut writer_a)
+            .create_data_device(client_a, device_a, None, &mut registry_a, &mut writer_a)
             .unwrap();
         control
-            .create_data_device(client_b, device_b, seat, None, &mut registry_b, &mut writer_b)
+            .create_data_device(client_b, device_b, None, &mut registry_b, &mut writer_b)
             .unwrap();
 
         let selection = control.take_source_for_selection(client_a, source).unwrap();
@@ -752,7 +718,6 @@ mod tests {
             .create_data_device(
                 client_id,
                 control_device,
-                seat,
                 None,
                 &mut registry,
                 &mut writer,
@@ -796,7 +761,7 @@ mod tests {
 
         control.create_data_source(client_id, source);
         control
-            .create_data_device(client_id, device, object(12), None, &mut registry, &mut writer)
+            .create_data_device(client_id, device, None, &mut registry, &mut writer)
             .unwrap();
         control.take_source_for_selection(client_id, source).unwrap();
         assert!(control.source_used(client_id, source));
@@ -823,7 +788,7 @@ mod tests {
         control.create_data_source(client_id, source);
         control.offer(client_id, source, "text/plain").unwrap();
         control
-            .create_data_device(client_id, device, object(12), None, &mut registry, &mut writer)
+            .create_data_device(client_id, device, None, &mut registry, &mut writer)
             .unwrap();
         let selection = control.take_source_for_selection(client_id, source).unwrap();
         data.replace_selection(

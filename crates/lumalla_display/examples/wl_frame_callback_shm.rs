@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     fs::File,
-    io::{self, Read, Write},
+    io::{Read, Write},
     mem,
     os::{
         fd::{AsRawFd, FromRawFd},

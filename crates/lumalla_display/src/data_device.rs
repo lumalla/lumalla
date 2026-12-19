@@ -1456,18 +1456,6 @@ impl DataDeviceManager {
         }
     }
 
-    /// Queue a cancel for a selection source owned by another protocol (e.g. data-control).
-    pub fn queue_source_cancel(
-        &mut self,
-        source_client: ClientId,
-        source_id: ObjectId,
-        kind: SelectionSourceKind,
-        immediate_client: Option<ClientId>,
-        writer: &mut Writer,
-    ) {
-        self.cancel_source(source_client, source_id, kind, immediate_client, writer);
-    }
-
     fn advertise_selection_to_focused(
         &mut self,
         selection: Option<SelectionState>,

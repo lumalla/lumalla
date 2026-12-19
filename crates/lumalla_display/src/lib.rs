@@ -240,8 +240,6 @@ pub(crate) struct CommittedFrame {
     pub format: u32,
     pub buffer_scale: i32,
     pub buffer_transform: u32,
-    pub offset_x: i32,
-    pub offset_y: i32,
     pub x: i32,
     pub y: i32,
     pub surface_width: i32,

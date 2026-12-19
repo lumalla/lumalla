@@ -32,7 +32,6 @@ pub enum LayerShellError {
     RoleConflict,
     AlreadyConstructed,
     InvalidLayer,
-    InvalidSurfaceState,
     InvalidSize,
     InvalidAnchor,
     InvalidKeyboardInteractivity,
@@ -153,9 +152,7 @@ struct LayerPendingState {
 
 #[derive(Debug)]
 struct LayerSurfaceState {
-    shell: ObjectId,
     wl_surface: ObjectId,
-    namespace: String,
     output: GlobalId,
     pending: LayerPendingState,
     current: LayerPendingState,
@@ -203,7 +200,6 @@ impl LayerShellManager {
         wl_surface: ObjectId,
         output: GlobalId,
         layer: u32,
-        namespace: String,
     ) -> Result<(), LayerShellError> {
         if !self.shells.contains_key(&(client_id, shell)) {
             return Err(LayerShellError::UnknownShell);
@@ -223,9 +219,7 @@ impl LayerShellManager {
         self.surfaces.insert(
             (client_id, id),
             LayerSurfaceState {
-                shell,
                 wl_surface,
-                namespace,
                 output,
                 pending,
                 current: pending,
@@ -311,15 +305,6 @@ impl LayerShellManager {
         self.surfaces
             .get(&(client_id, layer_surface))
             .map(|state| state.output)
-    }
-
-    pub fn bound_output_object(
-        &self,
-        client_id: ClientId,
-        wl_surface: ObjectId,
-    ) -> Option<(GlobalId, ObjectId)> {
-        let info = self.info_for_wl(client_id, wl_surface)?;
-        Some((info.output, info.wl_surface))
     }
 
     pub fn set_size(
@@ -659,41 +644,6 @@ impl LayerShellManager {
         })
     }
 
-    /// Top-most exclusive keyboard layer surface on any output (top/overlay preferred).
-    pub fn top_exclusive_keyboard_surface(&self) -> Option<(ClientId, ObjectId)> {
-        let mut best: Option<(LayerBand, ClientId, ObjectId)> = None;
-        for bands in self.stack.values() {
-            for (index, band_stack) in bands.iter().enumerate().rev() {
-                let band = match index {
-                    0 => LayerBand::Background,
-                    1 => LayerBand::Bottom,
-                    2 => LayerBand::Top,
-                    _ => LayerBand::Overlay,
-                };
-                if matches!(band, LayerBand::Background | LayerBand::Bottom) {
-                    continue;
-                }
-                for &(client_id, layer_id) in band_stack.iter().rev() {
-                    let Some(state) = self.surfaces.get(&(client_id, layer_id)) else {
-                        continue;
-                    };
-                    if state.mapped
-                        && !state.closed
-                        && state.current.keyboard_interactivity
-                            == KeyboardInteractivity::Exclusive
-                    {
-                        let candidate = (band, client_id, state.wl_surface);
-                        if best.is_none_or(|b| candidate.0 >= b.0) {
-                            best = Some(candidate);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        best.map(|(_, c, s)| (c, s))
-    }
-
     fn queue_configure(
         &mut self,
         client_id: ClientId,
@@ -948,7 +898,6 @@ mod tests {
             surface,
             1,
             ZWLR_LAYER_SHELL_V1_LAYER_TOP,
-            "panel".into(),
         )
         .unwrap();
         mgr.set_size(c, layer, 0, 30).unwrap();
@@ -1003,7 +952,6 @@ mod tests {
             object(3),
             1,
             ZWLR_LAYER_SHELL_V1_LAYER_TOP,
-            "x".into(),
         )
         .unwrap();
         mgr.set_size(c, object(2), 0, 10).unwrap();

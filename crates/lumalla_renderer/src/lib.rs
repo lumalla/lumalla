@@ -3578,13 +3578,6 @@ impl RendererState {
         atomic_modeset(drm_device.fd(), &physical.output, mode_blob.id(), fb_id)
             .context("Failed atomic modeset")?;
 
-        let zpos = self
-            .topologies
-            .get(&physical.drm_path)
-            .and_then(|topo| topo.plane(physical.output.plane_id))
-            .map(|p| p.zpos)
-            .unwrap_or(0);
-
         let cursor_plane: Option<DrmPlaneInfo> = self
             .topologies
             .get(&physical.drm_path)
@@ -3650,7 +3643,6 @@ impl RendererState {
             output.physical = Some(physical_output);
             let planes = output.ensure_planes(
                 physical.output.plane_id,
-                zpos,
                 target.width,
                 target.height,
                 cursor_plane.as_ref(),
@@ -3677,7 +3669,6 @@ impl RendererState {
             output.physical = Some(physical_output);
             let planes = output.ensure_planes(
                 physical.output.plane_id,
-                zpos,
                 target.width,
                 target.height,
                 cursor_plane.as_ref(),
@@ -3705,7 +3696,7 @@ impl RendererState {
         let old_buffers = if let Some(output) = self.outputs.get_mut(name) {
             output.physical = None;
             output.id = OutputId::virtual_output(name.to_string());
-            let planes = output.ensure_primary_planes(0, 0, width, height);
+            let planes = output.ensure_primary_planes(0, width, height);
             planes.primary.software = false;
             let old_current = planes.primary.current.replace(buffer);
             let old_pending = planes.primary.pending.take();
@@ -3721,7 +3712,7 @@ impl RendererState {
                 OutputPresentControl::new(token, 60_000),
                 self.alloc_output_content_owner(),
             );
-            let planes = output.ensure_primary_planes(0, 0, width, height);
+            let planes = output.ensure_primary_planes(0, width, height);
             planes.primary.current = Some(buffer);
             self.outputs.insert(name.to_string(), output);
             [None, None, None]
@@ -3963,11 +3954,9 @@ impl RendererState {
                     cursor_buffer_dirty,
                 )?;
 
-                self.gpu.surface_textures.prune_guide_labels(
-                    vulkan.device(),
-                    &compositor.descriptor_pool,
-                    self.guides.len() as u32,
-                )?;
+                self.gpu
+                    .surface_textures
+                    .prune_guide_labels(self.guides.len() as u32);
 
                 {
                     let GpuRenderResources {
@@ -4914,7 +4903,6 @@ impl RendererState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene_backing::{composite_cursor_into, composite_surface_full};
 
     #[test]
     fn fresh_renderer_reports_running_gpu_health() {
@@ -5073,79 +5061,6 @@ mod tests {
         let mut unknown_format = frame();
         unknown_format.format = 0xdead_beef;
         assert!(unknown_format.validate().is_err());
-    }
-
-    #[test]
-    fn composites_xrgb_at_origin_with_clear() {
-        let frame = SurfaceFrame {
-            owner_id: 1,
-            surface_id: 2,
-            buffer_id: 3,
-            pixels: Rc::new(vec![1, 2, 3, 0, 4, 5, 6, 0]),
-            width: 2,
-            height: 1,
-            stride: 8,
-            format: WL_SHM_FORMAT_XRGB8888,
-            x: 0,
-            y: 0,
-            buffer_scale: 1,
-            buffer_transform: 0,
-            surface_width: 2,
-            surface_height: 1,
-            viewport_src: None,
-            dmabuf: None,
-            damage: None,
-            buffer_damage: None,
-            full_surface: true,
-        };
-
-        let upload = composite_surface_full(&[&frame], 3, 1, [0.0, 0.0, 0.0, 1.0]).unwrap();
-        assert_eq!(upload.len(), 3 * 1 * 4);
-        assert_eq!(upload, vec![1, 2, 3, 255, 4, 5, 6, 255, 0, 0, 0, 255]);
-    }
-
-    #[test]
-    fn composites_frame_at_offset() {
-        let frame = SurfaceFrame {
-            pixels: Rc::new(vec![9, 8, 7, 6]),
-            width: 1,
-            height: 1,
-            stride: 4,
-            format: WL_SHM_FORMAT_ARGB8888,
-            x: 1,
-            y: 0,
-            buffer_scale: 1,
-            buffer_transform: 0,
-            surface_width: 1,
-            surface_height: 1,
-            damage: None,
-            full_surface: true,
-            ..frame()
-        };
-        let upload = composite_surface_full(&[&frame], 2, 1, [0.0, 0.0, 0.0, 1.0]).unwrap();
-        assert_eq!(upload, vec![0, 0, 0, 255, 9, 8, 7, 255]);
-    }
-
-    #[test]
-    fn composites_cursor_with_hotspot() {
-        let cursor = CursorFrame {
-            owner_id: 1,
-            surface_id: 3,
-            buffer_id: 4,
-            pixels: Rc::new(vec![10, 20, 30, 255]),
-            width: 1,
-            height: 1,
-            stride: 4,
-            format: WL_SHM_FORMAT_ARGB8888,
-            hotspot_x: 0,
-            hotspot_y: 0,
-            buffer_scale: 1,
-            buffer_transform: 0,
-            dmabuf: None,
-        };
-        let mut upload = composite_surface_full(&[], 2, 1, [0.0, 0.0, 0.0, 1.0]).unwrap();
-        composite_cursor_into(&mut upload, 2, 1, &cursor, 1, 0).unwrap();
-        assert_eq!(upload, vec![0, 0, 0, 255, 10, 20, 30, 255]);
     }
 
     #[test]

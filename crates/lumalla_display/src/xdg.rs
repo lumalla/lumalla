@@ -227,6 +227,7 @@ impl XdgManager {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn create_positioner(&mut self, client_id: ClientId, id: ObjectId) {
         self.positioners
             .insert((client_id, id), PositionerState::default());
@@ -368,6 +369,7 @@ impl XdgManager {
             .ok_or(XdgError::UnknownPositioner)
     }
 
+    #[cfg(test)]
     pub fn create_xdg_surface(
         &mut self,
         client_id: ClientId,
@@ -729,6 +731,7 @@ impl XdgManager {
         }
     }
 
+    #[cfg(test)]
     pub fn is_mapped_xdg_surface(&self, client_id: ClientId, id: ObjectId) -> bool {
         self.xdg_surfaces
             .get(&(client_id, id))
@@ -887,6 +890,7 @@ impl XdgManager {
             .map(|state| (state.min_size, state.max_size))
     }
 
+    #[cfg(test)]
     pub fn create_popup(
         &mut self,
         client_id: ClientId,
@@ -986,6 +990,7 @@ impl XdgManager {
     }
 
     /// Apply a new positioner to an existing popup and allocate a configure serial.
+    #[cfg(test)]
     pub fn reposition_popup(
         &mut self,
         client_id: ClientId,
@@ -1296,6 +1301,7 @@ impl XdgManager {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn current_window_geometry(
         &self,
         client_id: ClientId,
@@ -1371,15 +1377,6 @@ impl XdgManager {
             }
         }
         Ok(())
-    }
-
-    /// Apply pending ack on commit.
-    pub fn on_wl_surface_commit(
-        &mut self,
-        client_id: ClientId,
-        wl_surface: ObjectId,
-    ) -> Result<CommitOutcome, (ObjectId, XdgError)> {
-        self.on_wl_surface_commit_with_buffer(client_id, wl_surface, None)
     }
 
     /// Apply xdg double-buffered state. `buffer` is `Some(true)` for a non-null

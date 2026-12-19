@@ -164,7 +164,6 @@ pub const HW_CURSOR_MAX_SIZE: u32 = 256;
 pub struct PlanePipeline {
     pub plane_id: u32,
     pub kind: PlaneKind,
-    pub zpos: u32,
     pub geometry: PlaneGeometry,
     pub current: Option<ScanoutBuffer>,
     pub pending: Option<ScanoutBuffer>,
@@ -176,11 +175,10 @@ pub struct PlanePipeline {
 }
 
 impl PlanePipeline {
-    pub fn primary(plane_id: u32, zpos: u32, geometry: PlaneGeometry) -> Self {
+    pub fn primary(plane_id: u32, geometry: PlaneGeometry) -> Self {
         Self {
             plane_id,
             kind: PlaneKind::Primary,
-            zpos,
             geometry,
             current: None,
             pending: None,
@@ -194,7 +192,6 @@ impl PlanePipeline {
         Self {
             plane_id: 0,
             kind: PlaneKind::Cursor,
-            zpos: 0,
             geometry: PlaneGeometry::fullscreen(0, 0),
             current: None,
             pending: None,
@@ -208,7 +205,6 @@ impl PlanePipeline {
         Self {
             plane_id: info.plane_id,
             kind: PlaneKind::Cursor,
-            zpos: info.zpos,
             geometry: PlaneGeometry::cursor(0, 0, 0, 0),
             current: None,
             pending: None,
@@ -225,14 +221,6 @@ impl PlanePipeline {
     pub fn flip_busy(&self) -> bool {
         self.pending.is_some()
     }
-
-    /// Newest buffer content for this plane (queued → pending → current).
-    pub fn newest_buffer(&self) -> Option<&ScanoutBuffer> {
-        self.queued
-            .as_ref()
-            .or(self.pending.as_ref())
-            .or(self.current.as_ref())
-    }
 }
 
 pub struct OutputPlanes {
@@ -245,7 +233,6 @@ pub struct OutputPlanes {
 impl OutputPlanes {
     pub fn with_primary_and_cursor(
         plane_id: u32,
-        zpos: u32,
         width: u32,
         height: u32,
         cursor: Option<&DrmPlaneInfo>,
@@ -255,7 +242,7 @@ impl OutputPlanes {
             None => PlanePipeline::software_cursor(),
         };
         Self {
-            primary: PlanePipeline::primary(plane_id, zpos, PlaneGeometry::fullscreen(width, height)),
+            primary: PlanePipeline::primary(plane_id, PlaneGeometry::fullscreen(width, height)),
             cursor: Some(cursor),
             overlays: Vec::new(),
         }
@@ -321,10 +308,6 @@ impl OutputDirty {
         self.primary = true;
         self.cursor_image = true;
         self.cursor_pos = true;
-    }
-
-    pub fn clear(&mut self) {
-        *self = Self::default();
     }
 }
 
@@ -474,22 +457,16 @@ impl OutputState {
             .is_some_and(|p| p.hw_cursor_active())
     }
 
-    pub fn is_virtual(&self) -> bool {
-        self.physical.is_none()
-            && (self.id.connector_id == 0 || self.id.drm_path.as_os_str() == "virtual")
-    }
-
     pub fn ensure_planes(
         &mut self,
         plane_id: u32,
-        zpos: u32,
         width: u32,
         height: u32,
         cursor: Option<&DrmPlaneInfo>,
     ) -> &mut OutputPlanes {
         if self.planes.is_none() {
             self.planes = Some(OutputPlanes::with_primary_and_cursor(
-                plane_id, zpos, width, height, cursor,
+                plane_id, width, height, cursor,
             ));
         }
         self.planes.as_mut().unwrap()
@@ -499,20 +476,9 @@ impl OutputState {
     pub fn ensure_primary_planes(
         &mut self,
         plane_id: u32,
-        zpos: u32,
         width: u32,
         height: u32,
     ) -> &mut OutputPlanes {
-        self.ensure_planes(plane_id, zpos, width, height, None)
-    }
-}
-
-/// Empty topology placeholder used until a card is probed.
-pub fn empty_topology(path: PathBuf) -> DrmDeviceTopology {
-    DrmDeviceTopology {
-        path,
-        crtcs: Vec::new(),
-        planes: Vec::new(),
-        free_overlays: Vec::new(),
+        self.ensure_planes(plane_id, width, height, None)
     }
 }
