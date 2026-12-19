@@ -4,7 +4,7 @@ use anyhow::Context;
 use ash::vk;
 use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc};
-use log::{debug, error};
+use log::debug;
 
 use super::{Device, DeviceRef, MemoryAllocator};
 
@@ -15,8 +15,8 @@ use super::{Device, DeviceRef, MemoryAllocator};
 /// - Memory allocation via gpu-allocator
 /// - Image view creation for sampling/rendering
 ///
-/// Prefer [`Self::destroy`] so the allocation is returned to [`MemoryAllocator`].
-/// Dropping without that path leaks the suballocation until the allocator itself is dropped.
+/// [`Drop`] destroys the view and image, then returns the suballocation to the
+/// allocator this image holds a share of.
 pub struct Image {
     /// The Vulkan image handle
     image: vk::Image,
@@ -30,6 +30,7 @@ pub struct Image {
     extent: vk::Extent2D,
     /// The device that owns this image
     device: DeviceRef,
+    allocator: MemoryAllocator,
 }
 
 impl Image {
@@ -39,7 +40,7 @@ impl Image {
     /// and textures that will be sampled by the GPU.
     pub fn new_2d(
         device: &Device,
-        allocator: &mut MemoryAllocator,
+        allocator: &MemoryAllocator,
         format: vk::Format,
         extent: vk::Extent2D,
         usage: vk::ImageUsageFlags,
@@ -68,18 +69,33 @@ impl Image {
         let requirements = unsafe { device.handle().get_image_memory_requirements(image) };
 
         // Allocate memory using gpu-allocator
-        let allocation = allocator
-            .inner_mut()
-            .allocate(&AllocationCreateDesc {
-                name: "image",
-                requirements,
-                location: MemoryLocation::GpuOnly,
-                linear: false, // Optimal tiling is not linear
-                allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
-            })
-            .context("Failed to allocate memory for image")?;
+        let allocation = match allocator.allocate(&AllocationCreateDesc {
+            name: "image",
+            requirements,
+            location: MemoryLocation::GpuOnly,
+            linear: false, // Optimal tiling is not linear
+            allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+        }) {
+            Ok(allocation) => allocation,
+            Err(err) => {
+                unsafe { device.handle().destroy_image(image, None) };
+                return Err(err.context("Failed to allocate memory for image"));
+            }
+        };
+
+        // From here on, Drop releases whatever has been created if a step fails.
+        let mut this = Self {
+            image,
+            allocation: Some(allocation),
+            view: vk::ImageView::null(),
+            format,
+            extent,
+            device: device.retain(),
+            allocator: allocator.clone(),
+        };
 
         // Bind image to memory
+        let allocation = this.allocation.as_ref().expect("allocation set above");
         unsafe {
             device
                 .handle()
@@ -93,22 +109,15 @@ impl Image {
         );
 
         // Create image view
-        let view = Self::create_view(device.handle(), image, format, vk::ImageAspectFlags::COLOR)?;
+        this.view = Self::create_view(device.handle(), image, format, vk::ImageAspectFlags::COLOR)?;
 
-        Ok(Self {
-            image,
-            allocation: Some(allocation),
-            view,
-            format,
-            extent,
-            device: device.retain(),
-        })
+        Ok(this)
     }
 
     /// Creates a new 2D image suitable for use as a render target (color attachment).
     pub fn new_render_target(
         device: &Device,
-        allocator: &mut MemoryAllocator,
+        allocator: &MemoryAllocator,
         format: vk::Format,
         extent: vk::Extent2D,
     ) -> anyhow::Result<Self> {
@@ -153,30 +162,6 @@ impl Image {
         Ok(view)
     }
 
-    /// Destroy Vulkan objects and return the allocation to [`MemoryAllocator`].
-    pub fn destroy(mut self, allocator: &mut MemoryAllocator) {
-        self.destroy_vulkan_objects();
-        if let Some(allocation) = self.allocation.take() {
-            allocator.free(allocation);
-        }
-        debug!("Destroyed image");
-        // Skip Drop (objects already destroyed, allocation already freed).
-        std::mem::forget(self);
-    }
-
-    fn destroy_vulkan_objects(&mut self) {
-        if self.image == vk::Image::null() {
-            return;
-        }
-        unsafe {
-            self.device.destroy_image_view(self.view, None);
-            self.device.destroy_image(self.image, None);
-        }
-        // Prevent Drop from double-destroying if called from destroy().
-        self.view = vk::ImageView::null();
-        self.image = vk::Image::null();
-    }
-
     /// Returns the Vulkan image handle.
     pub fn image(&self) -> vk::Image {
         self.image
@@ -200,13 +185,12 @@ impl Image {
 
 impl Drop for Image {
     fn drop(&mut self) {
-        if self.image != vk::Image::null() {
-            self.destroy_vulkan_objects();
+        unsafe {
+            self.device.destroy_image_view(self.view, None);
+            self.device.destroy_image(self.image, None);
         }
-        if self.allocation.take().is_some() {
-            // gpu-allocator requires Allocator::free; without it the suballocation
-            // stays reserved until the allocator is dropped (VRAM leak / leak report).
-            error!("Image dropped without MemoryAllocator::free; GPU allocation leaked");
+        if let Some(allocation) = self.allocation.take() {
+            self.allocator.free(allocation);
         }
         debug!("Destroyed image");
     }

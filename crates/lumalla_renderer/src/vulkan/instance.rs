@@ -292,18 +292,10 @@ impl VulkanContext {
     }
 
     /// Creates a sampled BGRA texture for surface uploads.
-    pub fn create_sampled_image(&mut self, width: u32, height: u32) -> anyhow::Result<Image> {
-        let device = self
-            .device
-            .as_ref()
-            .expect("Device should always be present while VulkanContext is alive");
-        let allocator = self
-            .memory_allocator
-            .as_mut()
-            .expect("Memory allocator should always be present while VulkanContext is alive");
+    pub fn create_sampled_image(&self, width: u32, height: u32) -> anyhow::Result<Image> {
         Image::new_2d(
-            device,
-            allocator,
+            self.device(),
+            self.memory_allocator(),
             vk::Format::B8G8R8A8_UNORM,
             vk::Extent2D { width, height },
             vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
@@ -318,23 +310,11 @@ impl VulkanContext {
             .expect("Command pool should always be present while VulkanContext is alive")
     }
 
-    /// Returns a mutable reference to the memory allocator.
-    pub fn memory_allocator_mut(&mut self) -> &mut MemoryAllocator {
+    /// Returns the memory allocator.
+    pub fn memory_allocator(&self) -> &MemoryAllocator {
         self.memory_allocator
-            .as_mut()
+            .as_ref()
             .expect("Memory allocator should always be present while VulkanContext is alive")
-    }
-
-    /// Borrow device and allocator together (disjoint fields).
-    pub fn device_and_allocator_mut(&mut self) -> (&Device, &mut MemoryAllocator) {
-        (
-            self.device
-                .as_ref()
-                .expect("Device should always be present while VulkanContext is alive"),
-            self.memory_allocator
-                .as_mut()
-                .expect("Memory allocator should always be present while VulkanContext is alive"),
-        )
     }
 
     /// Acquire a reusable host-visible staging buffer with at least `size` bytes.
@@ -456,6 +436,7 @@ impl Drop for VulkanContext {
         }
         self.staging_pool = None;
 
+        // Images that outlive the context keep the allocator alive.
         drop(self.memory_allocator.take());
 
         // Releases this context's share of the device; the device and instance are

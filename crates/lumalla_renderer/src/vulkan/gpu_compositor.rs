@@ -19,9 +19,10 @@ const WL_SHM_FORMAT_XRGB8888: u32 = 1;
 const WL_SHM_FORMAT_ARGB8888: u32 = 0;
 
 use super::{
-    CommandBufferRecorder, DescriptorPool, DescriptorSetLayout, Device, DeviceRef, DmaBufImage,
+    CommandBufferRecorder, DescriptorPool, DescriptorSet, DescriptorSetLayout, Device, DeviceRef,
+    DmaBufImage,
     Fence,
-    Framebuffer, GraphicsPipeline, GraphicsPipelineBuilder, Image, MemoryAllocator, RenderPass,
+    Framebuffer, GraphicsPipeline, GraphicsPipelineBuilder, Image, RenderPass,
     Sampler, ShaderModule, StagingBuffer, VulkanContext, drm_fourcc_to_vulkan,
 };
 
@@ -348,24 +349,13 @@ pub struct GpuCompositor {
     _frag_shader: ShaderModule,
     _solid_vert_shader: ShaderModule,
     _solid_frag_shader: ShaderModule,
-    /// Destroyed after [`Self::descriptor_pool`] in [`Drop`] (sets reference the layout).
-    descriptor_layout: mem::ManuallyDrop<DescriptorSetLayout>,
-    /// Destroyed before [`Self::descriptor_layout`] in [`Drop`].
-    pub(crate) descriptor_pool: mem::ManuallyDrop<DescriptorPool>,
+    /// Allocated [`DescriptorSet`]s hold shares of the pool and layout, so cached
+    /// textures may outlive the compositor.
+    descriptor_layout: Rc<DescriptorSetLayout>,
+    pub(crate) descriptor_pool: Rc<DescriptorPool>,
     sampler: Sampler,
     /// Used when compositing a downscaled screencast so text stays readable.
     sampler_linear: Sampler,
-}
-
-impl Drop for GpuCompositor {
-    fn drop(&mut self) {
-        // SAFETY: each ManuallyDrop field is dropped exactly once here.
-        // Vulkan requires the pool (and its sets) to die before the set layout.
-        unsafe {
-            mem::ManuallyDrop::drop(&mut self.descriptor_pool);
-            mem::ManuallyDrop::drop(&mut self.descriptor_layout);
-        }
-    }
 }
 
 impl GpuCompositor {
@@ -428,8 +418,8 @@ impl GpuCompositor {
             _frag_shader: frag_shader,
             _solid_vert_shader: solid_vert_shader,
             _solid_frag_shader: solid_frag_shader,
-            descriptor_layout: mem::ManuallyDrop::new(descriptor_layout),
-            descriptor_pool: mem::ManuallyDrop::new(descriptor_pool),
+            descriptor_layout: Rc::new(descriptor_layout),
+            descriptor_pool: Rc::new(descriptor_pool),
             sampler,
             sampler_linear,
         })
@@ -453,7 +443,7 @@ impl GpuCompositor {
         self.draw_layer_prepared(
             device,
             recorder,
-            texture.descriptor_set,
+            texture.descriptor_set.handle(),
             dest,
             src_uv,
             output_width,
@@ -561,13 +551,15 @@ impl GpuCompositor {
     }
 }
 
+/// Dropping frees the descriptor sets, image and memory, so it must only happen
+/// once no in-flight submit samples it (see [`RetiredTexture`]).
 struct SurfaceTexture {
-    backing: TextureBacking,
     /// Nearest-neighbor sampling (scanout / 1:1 composites).
-    descriptor_set: vk::DescriptorSet,
+    descriptor_set: DescriptorSet,
     /// Linear sampling (downscaled screencast). Separate set so scanout never
     /// mutates a descriptor that may still be referenced by an in-flight submit.
-    descriptor_set_linear: vk::DescriptorSet,
+    descriptor_set_linear: DescriptorSet,
+    backing: TextureBacking,
     wl_format: u32,
     uploaded: bool,
     buffer_id: u32,
@@ -585,7 +577,7 @@ enum TextureBacking {
 
 /// Texture kept alive until the GPU submits that may still sample it complete.
 struct RetiredTexture {
-    texture: SurfaceTexture,
+    _texture: SurfaceTexture,
     /// Submit epochs that were in flight when this texture was retired. Safe to
     /// free once none of these epochs remain in flight.
     blocked_by: HashSet<u64>,
@@ -629,13 +621,13 @@ impl SurfaceTextureCache {
         let blocking = self.in_flight_epochs.clone();
         for (_, tex) in self.textures.drain() {
             self.retired.push(RetiredTexture {
-                texture: tex,
+                _texture: tex,
                 blocked_by: blocking.clone(),
             });
         }
         for (_, tex) in self.dmabuf_by_buffer.drain() {
             self.retired.push(RetiredTexture {
-                texture: tex,
+                _texture: tex,
                 blocked_by: blocking.clone(),
             });
         }
@@ -647,7 +639,7 @@ impl SurfaceTextureCache {
 
     fn retire(&mut self, tex: SurfaceTexture) {
         self.retired.push(RetiredTexture {
-            texture: tex,
+            _texture: tex,
             blocked_by: self.in_flight_epochs.clone(),
         });
     }
@@ -688,57 +680,24 @@ impl SurfaceTextureCache {
 
     /// Free descriptor sets and GPU allocations for retired textures whose
     /// blocking submits finished.
-    pub fn flush_retired(
-        &mut self,
-        device: &Device,
-        pool: &DescriptorPool,
-        allocator: &mut MemoryAllocator,
-    ) -> anyhow::Result<()> {
-        let mut i = 0;
-        while i < self.retired.len() {
-            let unblocked = self.retired[i]
+    pub fn flush_retired(&mut self) {
+        let in_flight = &self.in_flight_epochs;
+        self.retired.retain(|retired| {
+            retired
                 .blocked_by
                 .iter()
-                .all(|epoch| !self.in_flight_epochs.contains(epoch));
-            if unblocked {
-                let retired = self.retired.swap_remove(i);
-                destroy_texture(retired.texture, device, pool, allocator)?;
-            } else {
-                i += 1;
-            }
-        }
-        Ok(())
+                .any(|epoch| in_flight.contains(epoch))
+        });
     }
 
-    /// Destroy every cached/parked/retired texture (pool still valid).
+    /// Destroy every cached/parked/retired texture.
     ///
     /// Caller must have waited for in-flight GPU work first. Epochs are cleared
-    /// so every retired set can free immediately.
-    pub fn destroy_all(
-        &mut self,
-        device: &Device,
-        pool: &DescriptorPool,
-        allocator: &mut MemoryAllocator,
-    ) -> anyhow::Result<()> {
+    /// so every retired texture frees immediately.
+    pub fn destroy_all(&mut self) {
         self.clear();
         self.in_flight_epochs.clear();
-        self.flush_retired(device, pool, allocator)
-    }
-
-    /// Destroy image allocations after the descriptor pool is already gone.
-    pub fn abandon_all(&mut self, allocator: &mut MemoryAllocator) {
-        self.clear();
-        for retired in self.retired.drain(..) {
-            destroy_texture_backing(retired.texture.backing, allocator);
-        }
-        self.in_flight_epochs.clear();
-    }
-
-    /// Drop retired textures without freeing GPU allocations (allocator gone).
-    pub fn forget_retired(&mut self) {
         self.retired.clear();
-        self.in_flight_epochs.clear();
-        self.acquired_dmabufs.clear();
     }
 
     pub fn remove(&mut self, key: (u32, u32)) {
@@ -782,41 +741,7 @@ impl SurfaceTextureCache {
     }
 
     /// Drop a parked or currently-bound DMA-BUF import when the `wl_buffer` is destroyed.
-    pub fn remove_dmabuf_buffer(
-        &mut self,
-        _device: &Device,
-        _pool: &DescriptorPool,
-        owner_id: u32,
-        buffer_id: u32,
-    ) -> anyhow::Result<()> {
-        let buf_key = (owner_id, buffer_id);
-        if let Some(tex) = self.dmabuf_by_buffer.remove(&buf_key) {
-            self.retire(tex);
-        }
-        let doomed: Vec<(u32, u32)> = self
-            .textures
-            .iter()
-            .filter_map(|(&key, tex)| {
-                if key.0 == owner_id
-                    && tex.buffer_id == buffer_id
-                    && matches!(tex.backing, TextureBacking::Dmabuf(_))
-                {
-                    Some(key)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for key in doomed {
-            if let Some(tex) = self.textures.remove(&key) {
-                self.retire(tex);
-            }
-        }
-        Ok(())
-    }
-
-    /// Drop cached DMA-BUF entries without freeing descriptor sets (Vulkan already gone).
-    pub fn forget_dmabuf_buffer(&mut self, owner_id: u32, buffer_id: u32) {
+    pub fn remove_dmabuf_buffer(&mut self, owner_id: u32, buffer_id: u32) {
         let buf_key = (owner_id, buffer_id);
         if let Some(tex) = self.dmabuf_by_buffer.remove(&buf_key) {
             self.retire(tex);
@@ -1986,9 +1911,9 @@ fn build_layer_draw_list(
         }
         items.push(LayerDrawItem {
             descriptor_set: if use_linear {
-                texture.descriptor_set_linear
+                texture.descriptor_set_linear.handle()
             } else {
-                texture.descriptor_set
+                texture.descriptor_set.handle()
             },
             scene_dest,
             src_uv: surface_src_uv(frame),
@@ -2433,9 +2358,9 @@ fn draw_cursor_layer(
         && clip.is_none_or(|clip| dest_intersects_clip(dest, clip))
     {
         let descriptor_set = if use_linear {
-            texture.descriptor_set_linear
+            texture.descriptor_set_linear.handle()
         } else {
-            texture.descriptor_set
+            texture.descriptor_set.handle()
         };
         recorder.bind_pipeline(&compositor.pipeline);
         compositor.set_layer_viewport(recorder, output_width, output_height, clip);
@@ -2819,47 +2744,26 @@ fn alloc_texture_descriptors(
     device: &Device,
     compositor: &GpuCompositor,
     image_view: vk::ImageView,
-) -> anyhow::Result<(vk::DescriptorSet, vk::DescriptorSet)> {
+) -> anyhow::Result<(DescriptorSet, DescriptorSet)> {
     let nearest = compositor
         .descriptor_pool
-        .allocate_sampler_set(device, &compositor.descriptor_layout)?;
-    let linear = match compositor
+        .allocate_sampler_set(&compositor.descriptor_layout)?;
+    let linear = compositor
         .descriptor_pool
-        .allocate_sampler_set(device, &compositor.descriptor_layout)
-    {
-        Ok(set) => set,
-        Err(err) => {
-            let _ = compositor.descriptor_pool.free_set(device, nearest);
-            return Err(err);
-        }
-    };
-    write_texture_descriptor(device, nearest, image_view, compositor.sampler.handle());
+        .allocate_sampler_set(&compositor.descriptor_layout)?;
     write_texture_descriptor(
         device,
-        linear,
+        nearest.handle(),
+        image_view,
+        compositor.sampler.handle(),
+    );
+    write_texture_descriptor(
+        device,
+        linear.handle(),
         image_view,
         compositor.sampler_linear.handle(),
     );
     Ok((nearest, linear))
-}
-
-fn destroy_texture(
-    texture: SurfaceTexture,
-    device: &Device,
-    pool: &DescriptorPool,
-    allocator: &mut MemoryAllocator,
-) -> anyhow::Result<()> {
-    pool.free_set(device, texture.descriptor_set)?;
-    pool.free_set(device, texture.descriptor_set_linear)?;
-    destroy_texture_backing(texture.backing, allocator);
-    Ok(())
-}
-
-fn destroy_texture_backing(backing: TextureBacking, allocator: &mut MemoryAllocator) {
-    match backing {
-        TextureBacking::Shm(image) => image.destroy(allocator),
-        TextureBacking::Dmabuf(image) => drop(image),
-    }
 }
 
 fn write_texture_descriptor(

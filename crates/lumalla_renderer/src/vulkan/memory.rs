@@ -1,21 +1,35 @@
 //! GPU memory allocation using gpu-allocator
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use anyhow::Context;
 use ash::vk;
-use gpu_allocator::vulkan::{Allocation, Allocator, AllocatorCreateDesc};
+use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, Allocator, AllocatorCreateDesc};
 use gpu_allocator::{AllocationSizes, AllocatorDebugSettings};
 use log::{info, warn};
 
 use super::{Device, DeviceRef};
 
-/// Wrapper around gpu-allocator for Vulkan memory management.
-///
-/// This provides efficient sub-allocation of GPU memory for images and buffers.
-pub struct MemoryAllocator {
-    allocator: Allocator,
+struct AllocatorOwner {
+    allocator: RefCell<Allocator>,
     /// Declared after `allocator`: its drop frees memory blocks through this device.
     _device: DeviceRef,
 }
+
+impl Drop for AllocatorOwner {
+    fn drop(&mut self) {
+        info!("Destroying GPU memory allocator");
+    }
+}
+
+/// Shared handle to a gpu-allocator instance for Vulkan memory management.
+///
+/// This provides efficient sub-allocation of GPU memory for images and buffers.
+/// Every resource holding a suballocation keeps a clone, so the allocator (and
+/// the memory blocks backing those resources) outlives them.
+#[derive(Clone)]
+pub struct MemoryAllocator(Rc<AllocatorOwner>);
 
 impl MemoryAllocator {
     /// Creates a new memory allocator for the given device.
@@ -36,34 +50,24 @@ impl MemoryAllocator {
 
         info!("GPU memory allocator created");
 
-        Ok(Self {
-            allocator,
+        Ok(Self(Rc::new(AllocatorOwner {
+            allocator: RefCell::new(allocator),
             _device: device.retain(),
-        })
+        })))
     }
 
-    /// Returns a reference to the underlying allocator.
-    pub fn inner(&self) -> &Allocator {
-        &self.allocator
+    pub(crate) fn allocate(&self, desc: &AllocationCreateDesc<'_>) -> anyhow::Result<Allocation> {
+        self.0
+            .allocator
+            .borrow_mut()
+            .allocate(desc)
+            .context("GPU suballocation failed")
     }
 
-    /// Returns a mutable reference to the underlying allocator.
-    pub fn inner_mut(&mut self) -> &mut Allocator {
-        &mut self.allocator
-    }
-
-    /// Return a suballocation to the pool. Must be called instead of dropping [`Allocation`].
-    pub fn free(&mut self, allocation: Allocation) {
-        if let Err(err) = self.allocator.free(allocation) {
+    /// Return a suballocation to the pool.
+    pub(crate) fn free(&self, allocation: Allocation) {
+        if let Err(err) = self.0.allocator.borrow_mut().free(allocation) {
             warn!("Failed to free GPU allocation: {err}");
         }
-    }
-}
-
-impl Drop for MemoryAllocator {
-    fn drop(&mut self) {
-        info!("Destroying GPU memory allocator");
-        // Remaining DeviceMemory blocks are freed by gpu-allocator; call
-        // [`Self::free`] on every live [`Allocation`] first to avoid leak reports.
     }
 }

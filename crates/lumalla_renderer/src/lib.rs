@@ -77,28 +77,12 @@ impl GpuRenderResources {
         }
     }
 
-    /// Tear down GPU compositor state and free texture memory into `vulkan`'s allocator.
-    fn clear(&mut self, vulkan: Option<&mut VulkanContext>) {
-        match (vulkan, self.compositor.take()) {
-            (Some(vulkan), Some(compositor)) => {
-                let (device, allocator) = vulkan.device_and_allocator_mut();
-                let _ = self.surface_textures.destroy_all(
-                    device,
-                    &compositor.descriptor_pool,
-                    allocator,
-                );
-                drop(compositor);
-            }
-            (Some(vulkan), None) => {
-                self.surface_textures
-                    .abandon_all(vulkan.memory_allocator_mut());
-            }
-            (None, compositor) => {
-                drop(compositor);
-                self.surface_textures.clear();
-                self.surface_textures.forget_retired();
-            }
-        }
+    /// Tear down GPU compositor state and free all texture memory.
+    ///
+    /// Caller must have waited for in-flight GPU work first.
+    fn clear(&mut self) {
+        self.compositor = None;
+        self.surface_textures.destroy_all();
         self.guide_labels.clear();
     }
 
@@ -588,7 +572,7 @@ impl RendererState {
                 return;
             }
         }
-        self.gpu.clear(self.vulkan.as_mut());
+        self.gpu.clear();
         self.pending_damage.clear();
         self.pending_surface_buffer_damage.clear();
         self.pending_full_redraw = true;
@@ -654,28 +638,8 @@ impl RendererState {
         // Epochs leave `in_flight` only via `complete_submit` after a fence wait.
         // Do not prune them from a partial "live" set here — a just-submitted buffer
         // may still be a local before it is parked on an output/screencast slot.
-        let Some(compositor) = self.gpu.compositor.take() else {
-            if let Some(vulkan) = self.vulkan.as_mut() {
-                self.gpu
-                    .surface_textures
-                    .abandon_all(vulkan.memory_allocator_mut());
-            } else {
-                self.gpu.surface_textures.forget_retired();
-            }
-            return Ok(());
-        };
-        let result = (|| -> anyhow::Result<()> {
-            let vulkan = self
-                .vulkan
-                .as_mut()
-                .context("Vulkan missing while flushing retired textures")?;
-            let (device, allocator) = vulkan.device_and_allocator_mut();
-            self.gpu
-                .surface_textures
-                .flush_retired(device, &compositor.descriptor_pool, allocator)
-        })();
-        self.gpu.compositor = Some(compositor);
-        result
+        self.gpu.surface_textures.flush_retired();
+        Ok(())
     }
 
     fn install_scanout_gpu_pending(
@@ -1147,20 +1111,9 @@ impl RendererState {
 
     /// Drop a cached DMA-BUF import when the corresponding `wl_buffer` is destroyed.
     pub fn remove_dmabuf_buffer(&mut self, owner_id: u32, buffer_id: u32) -> anyhow::Result<()> {
-        let (Some(vulkan), Some(compositor)) = (self.vulkan.as_ref(), self.gpu.compositor.as_ref())
-        else {
-            self.gpu
-                .surface_textures
-                .forget_dmabuf_buffer(owner_id, buffer_id);
-            self.gpu.surface_textures.forget_retired();
-            return Ok(());
-        };
-        self.gpu.surface_textures.remove_dmabuf_buffer(
-            vulkan.device(),
-            &compositor.descriptor_pool,
-            owner_id,
-            buffer_id,
-        )?;
+        self.gpu
+            .surface_textures
+            .remove_dmabuf_buffer(owner_id, buffer_id);
         self.flush_retired_textures()
     }
 
@@ -2750,7 +2703,7 @@ impl RendererState {
         self.screencast_buffers.clear();
         self.scanout_pool.clear();
         self.pending_dmabuf_releases.clear();
-        self.gpu.clear(self.vulkan.as_mut());
+        self.gpu.clear();
         self.vulkan = None;
         self.invalidate_present_targets();
         self.pending_full_redraw = true;
@@ -4708,7 +4661,7 @@ impl RendererState {
     /// DRM output identity must be preserved (no full `drain_scanouts`).
     fn ensure_vulkan_forced(&mut self, preferred_drm_path: Option<&Path>) -> anyhow::Result<()> {
         if self.vulkan.is_some() {
-            self.gpu.clear(self.vulkan.as_mut());
+            self.gpu.clear();
             self.vulkan = None;
         }
         match preferred_drm_path {

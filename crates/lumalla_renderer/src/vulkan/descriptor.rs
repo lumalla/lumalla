@@ -1,8 +1,10 @@
 //! Descriptor set layout and management
 
+use std::rc::Rc;
+
 use anyhow::Context;
 use ash::vk;
-use log::debug;
+use log::{debug, warn};
 
 use super::{Device, DeviceRef};
 
@@ -105,24 +107,21 @@ impl DescriptorPool {
     }
 
     pub fn allocate_sampler_set(
-        &self,
-        device: &Device,
-        layout: &DescriptorSetLayout,
-    ) -> anyhow::Result<vk::DescriptorSet> {
+        self: &Rc<Self>,
+        layout: &Rc<DescriptorSetLayout>,
+    ) -> anyhow::Result<DescriptorSet> {
         let layouts = [layout.handle()];
         let allocate_info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(self.handle)
             .set_layouts(&layouts);
 
-        let sets = unsafe { device.handle().allocate_descriptor_sets(&allocate_info) }
+        let sets = unsafe { self.device.allocate_descriptor_sets(&allocate_info) }
             .context("Failed to allocate descriptor set")?;
-        Ok(sets[0])
-    }
-
-    pub fn free_set(&self, device: &Device, set: vk::DescriptorSet) -> anyhow::Result<()> {
-        unsafe { device.handle().free_descriptor_sets(self.handle, &[set]) }
-            .context("Failed to free descriptor set")?;
-        Ok(())
+        Ok(DescriptorSet {
+            handle: sets[0],
+            pool: Rc::clone(self),
+            _layout: Rc::clone(layout),
+        })
     }
 
     pub fn handle(&self) -> vk::DescriptorPool {
@@ -136,5 +135,33 @@ impl Drop for DescriptorPool {
             self.device.destroy_descriptor_pool(self.handle, None);
         }
         debug!("Destroyed descriptor pool");
+    }
+}
+
+/// A descriptor set returned to its pool on drop.
+///
+/// Holds shares of its pool and layout, so neither can be destroyed first.
+/// Callers must not drop a set that in-flight GPU work still binds.
+pub struct DescriptorSet {
+    handle: vk::DescriptorSet,
+    pool: Rc<DescriptorPool>,
+    _layout: Rc<DescriptorSetLayout>,
+}
+
+impl DescriptorSet {
+    pub fn handle(&self) -> vk::DescriptorSet {
+        self.handle
+    }
+}
+
+impl Drop for DescriptorSet {
+    fn drop(&mut self) {
+        if let Err(err) = unsafe {
+            self.pool
+                .device
+                .free_descriptor_sets(self.pool.handle, &[self.handle])
+        } {
+            warn!("Failed to free descriptor set: {err}");
+        }
     }
 }
