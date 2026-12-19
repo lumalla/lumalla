@@ -26,11 +26,45 @@ pub const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
 /// DRM fourcc: ABGR8888 ('AB24').
 pub const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
 
+struct OwnedImage {
+    handle: vk::Image,
+    device: DeviceRef,
+}
+
+impl Drop for OwnedImage {
+    fn drop(&mut self) {
+        unsafe { self.device.destroy_image(self.handle, None) };
+    }
+}
+
+struct OwnedMemory {
+    handle: vk::DeviceMemory,
+    device: DeviceRef,
+}
+
+impl Drop for OwnedMemory {
+    fn drop(&mut self) {
+        unsafe { self.device.free_memory(self.handle, None) };
+    }
+}
+
+struct OwnedImageView {
+    handle: vk::ImageView,
+    device: DeviceRef,
+}
+
+impl Drop for OwnedImageView {
+    fn drop(&mut self) {
+        unsafe { self.device.destroy_image_view(self.handle, None) };
+    }
+}
+
 /// A Vulkan image allocated for DMA-BUF export (and later KMS scanout).
 pub struct DmaBufImage {
-    image: vk::Image,
-    memory: vk::DeviceMemory,
-    view: vk::ImageView,
+    // Drop order matters: the view must be destroyed before its image.
+    view: OwnedImageView,
+    image: OwnedImage,
+    memory: OwnedMemory,
     format: vk::Format,
     extent: vk::Extent2D,
     modifier: u64,
@@ -164,13 +198,17 @@ impl DmaBufImage {
             .push_next(&mut external_memory_info)
             .push_next(&mut modifier_list_info);
 
-        let image = unsafe { device.handle().create_image(&image_info, None) }
-            .context("Failed to create exportable Vulkan image")?;
+        let image = OwnedImage {
+            handle: unsafe { device.handle().create_image(&image_info, None) }
+                .context("Failed to create exportable Vulkan image")?,
+            device: device.retain(),
+        };
 
         let mut dedicated_requirements = vk::MemoryDedicatedRequirements::default();
         let mut memory_requirements2 =
             vk::MemoryRequirements2::default().push_next(&mut dedicated_requirements);
-        let image_requirements_info = vk::ImageMemoryRequirementsInfo2::default().image(image);
+        let image_requirements_info =
+            vk::ImageMemoryRequirementsInfo2::default().image(image.handle);
         unsafe {
             device.handle().get_image_memory_requirements2(
                 &image_requirements_info,
@@ -188,7 +226,8 @@ impl DmaBufImage {
 
         let mut export_alloc_info = vk::ExportMemoryAllocateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-        let mut dedicated_alloc_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let mut dedicated_alloc_info =
+            vk::MemoryDedicatedAllocateInfo::default().image(image.handle);
 
         let mut alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(mem_requirements.size)
@@ -201,23 +240,26 @@ impl DmaBufImage {
             alloc_info = alloc_info.push_next(&mut dedicated_alloc_info);
         }
 
-        let memory = unsafe { device.handle().allocate_memory(&alloc_info, None) }
-            .context("Failed to allocate exportable Vulkan memory")?;
+        let memory = OwnedMemory {
+            handle: unsafe { device.handle().allocate_memory(&alloc_info, None) }
+                .context("Failed to allocate exportable Vulkan memory")?,
+            device: device.retain(),
+        };
 
-        unsafe { device.handle().bind_image_memory(image, memory, 0) }
+        unsafe { device.handle().bind_image_memory(image.handle, memory.handle, 0) }
             .context("Failed to bind exportable image memory")?;
 
         let mut modifier_props = vk::ImageDrmFormatModifierPropertiesEXT::default();
         unsafe {
             device
                 .image_drm_format_modifier()
-                .get_image_drm_format_modifier_properties(image, &mut modifier_props)
+                .get_image_drm_format_modifier_properties(image.handle, &mut modifier_props)
         }
         .context("Failed to query DRM format modifier for image")?;
 
         let layout = unsafe {
             device.handle().get_image_subresource_layout(
-                image,
+                image.handle,
                 vk::ImageSubresource {
                     aspect_mask: vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
                     mip_level: 0,
@@ -227,7 +269,7 @@ impl DmaBufImage {
         };
 
         let view_info = vk::ImageViewCreateInfo::default()
-            .image(image)
+            .image(image.handle)
             .view_type(vk::ImageViewType::TYPE_2D)
             .format(format)
             .components(vk::ComponentMapping::default())
@@ -239,8 +281,11 @@ impl DmaBufImage {
                 layer_count: 1,
             });
 
-        let view = unsafe { device.handle().create_image_view(&view_info, None) }
-            .context("Failed to create image view for exportable image")?;
+        let view = OwnedImageView {
+            handle: unsafe { device.handle().create_image_view(&view_info, None) }
+                .context("Failed to create image view for exportable image")?,
+            device: device.retain(),
+        };
 
         let stride = layout.row_pitch as u32;
         let offset = layout.offset as u32;
@@ -273,7 +318,7 @@ impl DmaBufImage {
     /// Exports the image memory as a DMA-BUF file descriptor.
     pub fn export_dma_buf(&self) -> anyhow::Result<OwnedFd> {
         let get_fd_info = vk::MemoryGetFdInfoKHR::default()
-            .memory(self.memory)
+            .memory(self.memory.handle)
             .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
 
         let fd = unsafe { self.external_memory_fd.get_memory_fd(&get_fd_info) }
@@ -331,20 +376,17 @@ impl DmaBufImage {
             .push_next(&mut external_memory_info)
             .push_next(&mut modifier_explicit);
 
-        let image = unsafe { device.handle().create_image(&image_info, None) }
-            .context("Failed to create Vulkan image for DMA-BUF import")?;
-
-        // Destroy image/memory on any failure before the full DmaBufImage is built.
-        let mut cleanup = ImportCleanup {
-            device: device.handle(),
-            image: Some(image),
-            memory: None,
+        let image = OwnedImage {
+            handle: unsafe { device.handle().create_image(&image_info, None) }
+                .context("Failed to create Vulkan image for DMA-BUF import")?,
+            device: device.retain(),
         };
 
         let mut dedicated_requirements = vk::MemoryDedicatedRequirements::default();
         let mut memory_requirements2 =
             vk::MemoryRequirements2::default().push_next(&mut dedicated_requirements);
-        let image_requirements_info = vk::ImageMemoryRequirementsInfo2::default().image(image);
+        let image_requirements_info =
+            vk::ImageMemoryRequirementsInfo2::default().image(image.handle);
         unsafe {
             device.handle().get_image_memory_requirements2(
                 &image_requirements_info,
@@ -363,7 +405,8 @@ impl DmaBufImage {
         let mut import_fd_info = vk::ImportMemoryFdInfoKHR::default()
             .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
             .fd(fd.as_raw_fd());
-        let mut dedicated_alloc_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let mut dedicated_alloc_info =
+            vk::MemoryDedicatedAllocateInfo::default().image(image.handle);
         let mut alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(mem_requirements.size.max(1))
             .memory_type_index(memory_type_index)
@@ -375,17 +418,19 @@ impl DmaBufImage {
             alloc_info = alloc_info.push_next(&mut dedicated_alloc_info);
         }
 
-        let memory = unsafe { device.handle().allocate_memory(&alloc_info, None) }
-            .context("Failed to import DMA-BUF into Vulkan memory")?;
+        let memory = OwnedMemory {
+            handle: unsafe { device.handle().allocate_memory(&alloc_info, None) }
+                .context("Failed to import DMA-BUF into Vulkan memory")?,
+            device: device.retain(),
+        };
         // Ownership of the FD transferred to Vulkan on success.
         std::mem::forget(fd);
-        cleanup.memory = Some(memory);
 
-        unsafe { device.handle().bind_image_memory(image, memory, 0) }
+        unsafe { device.handle().bind_image_memory(image.handle, memory.handle, 0) }
             .context("Failed to bind imported DMA-BUF memory")?;
 
         let view_info = vk::ImageViewCreateInfo::default()
-            .image(image)
+            .image(image.handle)
             .view_type(vk::ImageViewType::TYPE_2D)
             .format(format)
             .components(vk::ComponentMapping::default())
@@ -396,10 +441,11 @@ impl DmaBufImage {
                 base_array_layer: 0,
                 layer_count: 1,
             });
-        let view = unsafe { device.handle().create_image_view(&view_info, None) }
-            .context("Failed to create image view for imported DMA-BUF")?;
-
-        cleanup.disarm();
+        let view = OwnedImageView {
+            handle: unsafe { device.handle().create_image_view(&view_info, None) }
+                .context("Failed to create image view for imported DMA-BUF")?,
+            device: device.retain(),
+        };
 
         debug!(
             "Imported DMA-BUF as Vulkan image: {}x{} format={:?} modifier={:#x} stride={}",
@@ -422,11 +468,11 @@ impl DmaBufImage {
     }
 
     pub fn image(&self) -> vk::Image {
-        self.image
+        self.image.handle
     }
 
     pub fn view(&self) -> vk::ImageView {
-        self.view
+        self.view.handle
     }
 
     pub fn format(&self) -> vk::Format {
@@ -466,40 +512,7 @@ impl DmaBufImage {
 
 impl Drop for DmaBufImage {
     fn drop(&mut self) {
-        unsafe {
-            self.device.destroy_image_view(self.view, None);
-            self.device.destroy_image(self.image, None);
-            self.device.free_memory(self.memory, None);
-        }
-        debug!("Destroyed exportable Vulkan DMA-BUF image");
-    }
-}
-
-/// Rolls back a partially constructed DMA-BUF import on error.
-struct ImportCleanup<'a> {
-    device: &'a ash::Device,
-    image: Option<vk::Image>,
-    memory: Option<vk::DeviceMemory>,
-}
-
-impl ImportCleanup<'_> {
-    fn disarm(&mut self) {
-        self.image = None;
-        self.memory = None;
-    }
-}
-
-impl Drop for ImportCleanup<'_> {
-    fn drop(&mut self) {
-        // Image may already be bound to memory; destroy it before freeing.
-        unsafe {
-            if let Some(image) = self.image.take() {
-                self.device.destroy_image(image, None);
-            }
-            if let Some(memory) = self.memory.take() {
-                self.device.free_memory(memory, None);
-            }
-        }
+        debug!("Destroying Vulkan DMA-BUF image");
     }
 }
 
