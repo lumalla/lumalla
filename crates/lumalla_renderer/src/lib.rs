@@ -56,7 +56,7 @@ pub use crate::scene_backing::{
 };
 pub use crate::scheduler::{FrameTimings, RenderScheduler};
 use crate::vulkan::{
-    DRM_FORMAT_ARGB8888, DmaBufImage, Framebuffer, GpuCompositor, GpuWorkBatch,
+    DRM_FORMAT_ARGB8888, DmaBufImage, Framebuffer, GpuCompositor, GpuWorkBatch, SubmitEpoch,
     SurfaceTextureCache, VulkanContext, blit_image_region, clear_dma_image_color,
     composite_layers_to_image, composite_to_scanout, download_bgra_region, map_rect_through_view,
     overlay_cursor_on_image, upload_bgra_to_image, vulkan_to_drm_fourcc,
@@ -635,9 +635,6 @@ impl RendererState {
         if !self.gpu.surface_textures.has_retired() {
             return Ok(());
         }
-        // Epochs leave `in_flight` only via `complete_submit` after a fence wait.
-        // Do not prune them from a partial "live" set here — a just-submitted buffer
-        // may still be a local before it is parked on an output/screencast slot.
         self.gpu.surface_textures.flush_retired();
         Ok(())
     }
@@ -646,10 +643,8 @@ impl RendererState {
         &mut self,
         buffer: &mut ScanoutBuffer,
         pending: crate::vulkan::PendingGpuSubmit,
-        texture_epoch: u64,
+        texture_epoch: SubmitEpoch,
     ) -> anyhow::Result<()> {
-        // Attach the epoch opened before recording first so a failure finishing the
-        // previous submit cannot drop tracking for textures this batch still samples.
         let previous = buffer.gpu_pending.take();
         buffer.gpu_pending = Some(pending.with_texture_epoch(texture_epoch));
         if let Some(previous) = previous {
@@ -662,16 +657,13 @@ impl RendererState {
         &mut self,
         pending: crate::vulkan::PendingGpuSubmit,
     ) -> anyhow::Result<()> {
-        let epoch = pending.texture_epoch();
         let vulkan = self
             .vulkan
             .as_mut()
             .context("VulkanContext missing while finishing GPU work")?;
-        pending.wait(vulkan)?;
-        if let Some(epoch) = epoch {
-            self.gpu.surface_textures.complete_submit(epoch);
-        }
-        self.flush_retired_textures()
+        let result = pending.wait(vulkan);
+        self.flush_retired_textures()?;
+        result
     }
 
     fn note_pointer_damage(&mut self, new_x: i32, new_y: i32) {
@@ -1745,9 +1737,8 @@ impl RendererState {
 
         let mut batch = GpuWorkBatch::new();
         // Open before any sync/retire so replacements stay blocked until this submit finishes.
-        let texture_epoch = self.gpu.surface_textures.begin_submit();
-        // Cleared after a successful install; otherwise Drop-path cleanup completes it.
-        let mut pending_epoch = Some(texture_epoch);
+        // Taken by a successful install; still `Some` means the batch was not submitted.
+        let mut texture_epoch = Some(self.gpu.surface_textures.begin_submit());
         let result = (|| -> anyhow::Result<()> {
             // Clear so multi-region / partial coverage never leaves framebuffer garbage.
             let dst = {
@@ -1893,17 +1884,15 @@ impl RendererState {
                 .context("Vulkan missing for screencast submit")?;
             let pending = std::mem::replace(&mut batch, GpuWorkBatch::new()).submit(vulkan)?;
             let serial = self.screencast_content_serial;
-            // install always takes ownership of the epoch (on the slot or via finish).
-            let _ = pending_epoch.take();
-            self.install_screencast_gpu_pending(stream_id, index, pending, serial, texture_epoch)?;
+            let epoch = texture_epoch.take().context("screencast submit epoch already taken")?;
+            self.install_screencast_gpu_pending(stream_id, index, pending, serial, epoch)?;
             Ok(())
         })();
-        if let Some(epoch) = pending_epoch.take() {
+        if texture_epoch.take().is_some() {
             self.gpu.surface_textures.discard_acquired_dmabufs();
             if let Some(vulkan) = self.vulkan.as_mut() {
                 batch.abandon(vulkan);
             }
-            self.gpu.surface_textures.complete_submit(epoch);
         }
         result
     }
@@ -1985,26 +1974,16 @@ impl RendererState {
         let mut batch = GpuWorkBatch::new();
         let texture_epoch = self.gpu.surface_textures.begin_submit();
         let composite_result = {
-            let vulkan = match self
+            let vulkan = self
                 .vulkan
                 .as_mut()
-                .context("Vulkan missing for window screencast")
-            {
-                Ok(vulkan) => vulkan,
-                Err(error) => {
-                    self.gpu.surface_textures.complete_submit(texture_epoch);
-                    return Err(error);
-                }
-            };
+                .context("Vulkan missing for window screencast")?;
             if let Err(error) = self.gpu.ensure_compositor(vulkan) {
                 // `vulkan` borrow ends when this block returns.
                 Err(error)
             } else {
                 let Some(compositor) = self.gpu.compositor.take() else {
-                    return {
-                        self.gpu.surface_textures.complete_submit(texture_epoch);
-                        Err(anyhow::anyhow!("GPU compositor missing"))
-                    };
+                    return Err(anyhow::anyhow!("GPU compositor missing"));
                 };
 
                 let result = (|| -> anyhow::Result<()> {
@@ -2085,30 +2064,16 @@ impl RendererState {
             if let Some(vulkan) = self.vulkan.as_mut() {
                 batch.abandon(vulkan);
             }
-            self.gpu.surface_textures.complete_submit(texture_epoch);
             return Err(error);
         }
         drop(frame_layers);
 
         let pending = {
-            let vulkan = match self
+            let vulkan = self
                 .vulkan
                 .as_mut()
-                .context("Vulkan missing for window screencast submit")
-            {
-                Ok(vulkan) => vulkan,
-                Err(error) => {
-                    self.gpu.surface_textures.complete_submit(texture_epoch);
-                    return Err(error);
-                }
-            };
-            match batch.submit(vulkan) {
-                Ok(pending) => pending,
-                Err(error) => {
-                    self.gpu.surface_textures.complete_submit(texture_epoch);
-                    return Err(error);
-                }
-            }
+                .context("Vulkan missing for window screencast submit")?;
+            batch.submit(vulkan)?
         };
         let serial = self.screencast_content_serial;
         self.install_screencast_gpu_pending(stream_id, index, pending, serial, texture_epoch)?;
@@ -2121,7 +2086,7 @@ impl RendererState {
         index: usize,
         pending: crate::vulkan::PendingGpuSubmit,
         serial: u64,
-        texture_epoch: u64,
+        texture_epoch: SubmitEpoch,
     ) -> anyhow::Result<()> {
         let previous = self
             .screencast_buffers
@@ -2133,8 +2098,6 @@ impl RendererState {
             .get_mut(&stream_id)
             .and_then(|slots| slots.get_mut(index))
         {
-            // Attach the pre-opened epoch before finishing prior work so tracking
-            // cannot be dropped while this batch's textures are still live.
             slot.gpu_pending = Some(pending.with_texture_epoch(texture_epoch));
             slot.in_use = true;
             slot.fresh = false;
@@ -2143,7 +2106,7 @@ impl RendererState {
                 self.finish_gpu_pending(previous)?;
             }
         } else {
-            // Slot vanished; finish immediately so the epoch does not leak.
+            // Slot vanished; finish immediately.
             if let Some(previous) = previous {
                 self.finish_gpu_pending(previous)?;
             }
@@ -2394,16 +2357,12 @@ impl RendererState {
             let Some(pending) = pending else {
                 continue;
             };
-            let epoch = pending.texture_epoch();
             let vulkan = self
                 .vulkan
                 .as_mut()
                 .context("Vulkan missing while polling screencast GPU work")?;
             match pending.try_complete(vulkan)? {
                 None => {
-                    if let Some(epoch) = epoch {
-                        self.gpu.surface_textures.complete_submit(epoch);
-                    }
                     let _ = self.flush_retired_textures();
                     ready.push((stream_id, index));
                 }
@@ -2702,7 +2661,8 @@ impl RendererState {
 
         self.screencast_buffers.clear();
         self.scanout_pool.clear();
-        self.pending_dmabuf_releases.clear();
+        // Dropping the submits above ended their epochs, so pending DMA-BUF releases
+        // are delivered by the next `flush_dmabuf_release_notifications`.
         self.gpu.clear();
         self.vulkan = None;
         self.invalidate_present_targets();
@@ -3939,7 +3899,6 @@ impl RendererState {
             // Open before sync_scene so textures retired while recording stay blocked
             // by this submit's epoch until the fence completes.
             let texture_epoch = self.gpu.surface_textures.begin_submit();
-            let mut pending_epoch = Some(texture_epoch);
             let gpu_result = (|| -> anyhow::Result<()> {
                 self.gpu.surface_textures.sync_scene(
                     vulkan,
@@ -4031,9 +3990,7 @@ impl RendererState {
             if let Err(error) = gpu_result {
                 batch.abandon(vulkan);
                 self.gpu.surface_textures.discard_acquired_dmabufs();
-                if let Some(epoch) = pending_epoch.take() {
-                    self.gpu.surface_textures.complete_submit(epoch);
-                }
+                drop(texture_epoch);
                 self.gpu.compositor = Some(compositor);
                 // Finish other outputs' in-flight work, then wipe texture state.
                 if let Err(wait_err) = self.wait_all_pending_gpu() {
@@ -4051,17 +4008,7 @@ impl RendererState {
             }
             self.gpu.compositor = Some(compositor);
 
-            let pending = match std::mem::replace(&mut batch, GpuWorkBatch::new()).submit(vulkan) {
-                Ok(pending) => pending,
-                Err(error) => {
-                    if let Some(epoch) = pending_epoch.take() {
-                        self.gpu.surface_textures.complete_submit(epoch);
-                    }
-                    return Err(error);
-                }
-            };
-            // install takes ownership of the epoch on the scanout buffer.
-            let _ = pending_epoch.take();
+            let pending = std::mem::replace(&mut batch, GpuWorkBatch::new()).submit(vulkan)?;
             self.install_scanout_gpu_pending(&mut buffer, pending, texture_epoch)?;
             // sync_scene may have retired replaced textures; free any unblocked ones.
             let _ = self.flush_retired_textures();
@@ -5215,7 +5162,7 @@ mod tests {
         );
         assert!(state.take_ready_dmabuf_releases_inner().is_empty());
 
-        state.gpu.surface_textures.complete_submit(epoch);
+        drop(epoch);
         assert_eq!(state.take_ready_dmabuf_releases_inner(), vec![(1, 10)]);
     }
 
@@ -5232,10 +5179,10 @@ mod tests {
                 .gpu
                 .surface_textures
                 .snapshot_in_flight_epochs()
-                .contains(&epoch),
+                .contains(&epoch.id()),
             "open epochs must survive flush_retired_textures"
         );
-        state.gpu.surface_textures.complete_submit(epoch);
+        drop(epoch);
     }
 
     #[test]
@@ -5247,7 +5194,7 @@ mod tests {
             DmabufReleaseSchedule::Deferred
         );
         state.cancel_dmabuf_release_inner(1, 10);
-        state.gpu.surface_textures.complete_submit(epoch);
+        drop(epoch);
         assert!(state.take_ready_dmabuf_releases_inner().is_empty());
     }
 
@@ -5296,7 +5243,7 @@ mod tests {
             role: SurfaceSubmitRole::Content,
         };
         RenderSink::submit_surface(&mut state, submit).unwrap();
-        state.gpu.surface_textures.complete_submit(epoch);
+        drop(epoch);
         assert!(state.take_ready_dmabuf_releases_inner().is_empty());
     }
 }

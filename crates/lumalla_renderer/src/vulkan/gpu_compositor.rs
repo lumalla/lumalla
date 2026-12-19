@@ -1,5 +1,6 @@
 //! GPU compositing: surface texture cache and scanout render pass.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::mem;
@@ -201,8 +202,8 @@ pub struct PendingGpuSubmit {
     retained: Vec<RetainedResource>,
     /// Device whose command pool `command_buffers` came from.
     device: Option<DeviceRef>,
-    /// Texture-cache epoch from [`SurfaceTextureCache::begin_submit`], if tracked.
-    texture_epoch: Option<u64>,
+    /// Keeps this submit's epoch in flight; dropped only after the fence wait.
+    texture_epoch: Option<SubmitEpoch>,
 }
 
 impl PendingGpuSubmit {
@@ -232,21 +233,18 @@ impl PendingGpuSubmit {
         }
         vulkan.release_staging_many(self.staging.drain(..));
         self.retained.clear();
+        self.texture_epoch = None;
     }
 
     pub fn is_pending(&self) -> bool {
         self.fence.is_some()
     }
 
-    /// Bind this submit to a [`SurfaceTextureCache::begin_submit`] epoch.
-    pub fn with_texture_epoch(mut self, epoch: u64) -> Self {
+    /// Bind this submit to a [`SurfaceTextureCache::begin_submit`] epoch, which
+    /// stays in flight until this submit completes or is dropped.
+    pub fn with_texture_epoch(mut self, epoch: SubmitEpoch) -> Self {
         self.texture_epoch = Some(epoch);
         self
-    }
-
-    /// Epoch used for deferred texture retirement, if any.
-    pub fn texture_epoch(&self) -> Option<u64> {
-        self.texture_epoch
     }
 
     /// Recycle command buffers and return staging to the pool after the fence has signaled.
@@ -299,8 +297,9 @@ impl PendingGpuSubmit {
 
 impl Drop for PendingGpuSubmit {
     fn drop(&mut self) {
-        // Staging buffers, retained images/framebuffers and the fence must outlive
-        // GPU use; `retained` drops after this body, i.e. after the fence wait.
+        // Staging buffers, retained images/framebuffers, the texture epoch and the
+        // fence must outlive GPU use; the remaining fields drop after this body,
+        // i.e. after the fence wait.
         if let Some(fence) = self.fence.take() {
             if let Err(err) = fence.wait_default() {
                 // Avoid wait_idle spam when the device is already gone.
@@ -575,6 +574,27 @@ enum TextureBacking {
     Dmabuf(DmaBufImage),
 }
 
+/// Marks one GPU submit's texture epoch as in flight until dropped.
+///
+/// Owned by the [`PendingGpuSubmit`] it belongs to, whose `Drop` waits for the
+/// fence first, so the epoch cannot end while the GPU may still sample textures.
+pub struct SubmitEpoch {
+    id: u64,
+    in_flight: Rc<RefCell<HashSet<u64>>>,
+}
+
+impl SubmitEpoch {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl Drop for SubmitEpoch {
+    fn drop(&mut self) {
+        self.in_flight.borrow_mut().remove(&self.id);
+    }
+}
+
 /// Texture kept alive until the GPU submits that may still sample it complete.
 struct RetiredTexture {
     _texture: SurfaceTexture,
@@ -593,8 +613,8 @@ pub struct SurfaceTextureCache {
     /// Textures no longer referenced by the cache, kept alive until in-flight GPU
     /// submits that may still sample them have finished.
     retired: Vec<RetiredTexture>,
-    /// Epochs of GPU submits that have been installed but not yet finished.
-    in_flight_epochs: HashSet<u64>,
+    /// Epochs of live [`SubmitEpoch`] tokens (GPU submits not yet finished).
+    in_flight_epochs: Rc<RefCell<HashSet<u64>>>,
     next_submit_epoch: u64,
     /// DMA-BUF images acquired for sampling in the current GPU work batch.
     /// Released back to `QUEUE_FAMILY_EXTERNAL` after composite (before submit).
@@ -611,14 +631,14 @@ impl SurfaceTextureCache {
             dmabuf_by_buffer: HashMap::new(),
             guide_label_uploaded: HashMap::new(),
             retired: Vec::new(),
-            in_flight_epochs: HashSet::new(),
+            in_flight_epochs: Rc::new(RefCell::new(HashSet::new())),
             next_submit_epoch: 1,
             acquired_dmabufs: Vec::new(),
         }
     }
 
     pub fn clear(&mut self) {
-        let blocking = self.in_flight_epochs.clone();
+        let blocking = self.snapshot_in_flight_epochs();
         for (_, tex) in self.textures.drain() {
             self.retired.push(RetiredTexture {
                 _texture: tex,
@@ -632,45 +652,43 @@ impl SurfaceTextureCache {
             });
         }
         self.guide_label_uploaded.clear();
-        // Keep in_flight_epochs so retired textures stay blocked until
-        // [`Self::complete_submit`] (or [`Self::destroy_all`] force-frees).
+        // Retired textures stay blocked until their submits' epoch tokens drop
+        // (or [`Self::destroy_all`] force-frees).
         self.acquired_dmabufs.clear();
     }
 
     fn retire(&mut self, tex: SurfaceTexture) {
         self.retired.push(RetiredTexture {
             _texture: tex,
-            blocked_by: self.in_flight_epochs.clone(),
+            blocked_by: self.snapshot_in_flight_epochs(),
         });
     }
 
-    /// Allocate a submit epoch and mark it in flight.
+    /// Allocate a submit epoch and mark it in flight until the token drops.
     ///
     /// Call this **before** recording/`sync_scene` so textures retired while
-    /// building the batch are blocked by this epoch. Pair with
-    /// [`Self::complete_submit`] after the fence signals.
-    pub fn begin_submit(&mut self) -> u64 {
-        let epoch = self.next_submit_epoch;
+    /// building the batch are blocked by this epoch. Hand the token to the
+    /// resulting [`PendingGpuSubmit`]; dropping it on any failure path before
+    /// submit ends the epoch.
+    pub fn begin_submit(&mut self) -> SubmitEpoch {
+        let id = self.next_submit_epoch;
         self.next_submit_epoch = self.next_submit_epoch.wrapping_add(1).max(1);
-        self.in_flight_epochs.insert(epoch);
-        epoch
-    }
-
-    /// Mark a submit finished so retired textures blocked only on it can flush.
-    pub fn complete_submit(&mut self, epoch: u64) {
-        self.in_flight_epochs.remove(&epoch);
+        self.in_flight_epochs.borrow_mut().insert(id);
+        SubmitEpoch {
+            id,
+            in_flight: Rc::clone(&self.in_flight_epochs),
+        }
     }
 
     /// Snapshot of submit epochs that may still sample cached textures.
     pub fn snapshot_in_flight_epochs(&self) -> HashSet<u64> {
-        self.in_flight_epochs.clone()
+        self.in_flight_epochs.borrow().clone()
     }
 
     /// True when none of `epochs` remain in flight.
     pub fn epochs_complete(&self, epochs: &HashSet<u64>) -> bool {
-        epochs
-            .iter()
-            .all(|epoch| !self.in_flight_epochs.contains(epoch))
+        let in_flight = self.in_flight_epochs.borrow();
+        epochs.iter().all(|epoch| !in_flight.contains(epoch))
     }
 
     /// Whether any textures are waiting to be freed after GPU work completes.
@@ -681,7 +699,7 @@ impl SurfaceTextureCache {
     /// Free descriptor sets and GPU allocations for retired textures whose
     /// blocking submits finished.
     pub fn flush_retired(&mut self) {
-        let in_flight = &self.in_flight_epochs;
+        let in_flight = self.in_flight_epochs.borrow();
         self.retired.retain(|retired| {
             retired
                 .blocked_by
@@ -692,11 +710,10 @@ impl SurfaceTextureCache {
 
     /// Destroy every cached/parked/retired texture.
     ///
-    /// Caller must have waited for in-flight GPU work first. Epochs are cleared
-    /// so every retired texture frees immediately.
+    /// Caller must have waited for in-flight GPU work first; retired textures are
+    /// freed even if their epochs are still open.
     pub fn destroy_all(&mut self) {
         self.clear();
-        self.in_flight_epochs.clear();
         self.retired.clear();
     }
 
@@ -3218,15 +3235,27 @@ mod tests {
     }
 
     #[test]
-    fn clear_keeps_in_flight_epochs_until_complete_or_destroy() {
+    fn clear_keeps_in_flight_epochs_until_token_drops() {
         let mut cache = SurfaceTextureCache::new();
         let epoch = cache.begin_submit();
+        let id = epoch.id();
         cache.clear();
         assert!(
-            cache.snapshot_in_flight_epochs().contains(&epoch),
+            cache.snapshot_in_flight_epochs().contains(&id),
             "clear must not drop open submit epochs (retired textures stay blocked)"
         );
-        cache.complete_submit(epoch);
-        assert!(!cache.snapshot_in_flight_epochs().contains(&epoch));
+        drop(epoch);
+        assert!(!cache.snapshot_in_flight_epochs().contains(&id));
+    }
+
+    #[test]
+    fn dropping_pending_submit_ends_its_epoch() {
+        let mut cache = SurfaceTextureCache::new();
+        let epoch = cache.begin_submit();
+        let id = epoch.id();
+        let pending = PendingGpuSubmit::empty().with_texture_epoch(epoch);
+        assert!(!cache.epochs_complete(&HashSet::from([id])));
+        drop(pending);
+        assert!(cache.epochs_complete(&HashSet::from([id])));
     }
 }
