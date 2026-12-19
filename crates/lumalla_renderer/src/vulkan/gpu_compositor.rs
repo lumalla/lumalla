@@ -2646,13 +2646,23 @@ fn record_bgra_texture_upload(
     command_buffer: vk::CommandBuffer,
 ) -> anyhow::Result<()> {
     let device = vulkan.device();
-    let old_layout = if previously_uploaded {
-        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+    // In-place updates must wait for earlier fragment-shader samples (possibly from
+    // still in-flight submits) and for a previous region's copy in this batch.
+    let (old_layout, src_stage, src_access) = if previously_uploaded {
+        (
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::TRANSFER_WRITE,
+        )
     } else {
-        vk::ImageLayout::UNDEFINED
+        (
+            vk::ImageLayout::UNDEFINED,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::AccessFlags::empty(),
+        )
     };
     let to_transfer = vk::ImageMemoryBarrier::default()
-        .src_access_mask(vk::AccessFlags::MEMORY_READ)
+        .src_access_mask(src_access)
         .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
         .old_layout(old_layout)
         .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
@@ -2663,7 +2673,7 @@ fn record_bgra_texture_upload(
     unsafe {
         device.handle().cmd_pipeline_barrier(
             command_buffer,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
+            src_stage,
             vk::PipelineStageFlags::TRANSFER,
             vk::DependencyFlags::empty(),
             &[],

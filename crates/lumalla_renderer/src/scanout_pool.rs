@@ -17,6 +17,27 @@ const POOL_MAX_PER_KEY: usize = 3;
 /// Sentinel path key for virtual (non-KMS) scanout buffers.
 pub(crate) const VIRTUAL_SCANOUT_PATH: &str = "virtual";
 
+/// `content_owner` of a buffer not last filled by any output.
+pub(crate) const NO_CONTENT_OWNER: u64 = 0;
+
+/// Age of `buffer`'s contents as seen by `owner` about to present `next_serial`.
+///
+/// Pool buffers are shared across outputs (and output re-creations) with the same
+/// key, so serials are only comparable when `owner` itself last filled the buffer.
+/// `None` means the contents are unknown and the caller must fully redraw.
+pub(crate) fn scanout_buffer_age(
+    fresh: bool,
+    content_owner: u64,
+    content_serial: u64,
+    owner: u64,
+    next_serial: u64,
+) -> Option<u64> {
+    if fresh || content_serial == 0 || owner == NO_CONTENT_OWNER || content_owner != owner {
+        return None;
+    }
+    Some(next_serial.wrapping_sub(content_serial))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ScanoutBufferKey {
     pub drm_path: PathBuf,
@@ -40,6 +61,8 @@ pub(crate) struct ScanoutBuffer {
     pub fresh: bool,
     /// Present serial last written into this buffer (`0` = never filled).
     pub content_serial: u64,
+    /// [`crate::output::OutputState::content_owner`] that wrote `content_serial`.
+    pub content_owner: u64,
     /// GPU work that must finish before flip or reuse.
     pub gpu_pending: ManuallyDrop<Option<crate::vulkan::PendingGpuSubmit>>,
 }
@@ -198,6 +221,7 @@ fn create_kms_scanout_buffer(
         framebuffer: ManuallyDrop::new(framebuffer),
         fresh: true,
         content_serial: 0,
+        content_owner: NO_CONTENT_OWNER,
         gpu_pending: ManuallyDrop::new(None),
     })
 }
@@ -222,6 +246,7 @@ fn create_virtual_scanout_buffer(
         framebuffer: ManuallyDrop::new(framebuffer),
         fresh: true,
         content_serial: 0,
+        content_owner: NO_CONTENT_OWNER,
         gpu_pending: ManuallyDrop::new(None),
     })
 }
@@ -245,5 +270,16 @@ mod tests {
             fourcc: 0x34325258,
         };
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn buffer_age_requires_same_content_owner() {
+        assert_eq!(scanout_buffer_age(false, 7, 10, 7, 12), Some(2));
+        // Another output (or a re-created one) with a lockstep serial.
+        assert_eq!(scanout_buffer_age(false, 7, 10, 8, 11), None);
+        // Output not created yet.
+        assert_eq!(scanout_buffer_age(false, 7, 10, NO_CONTENT_OWNER, 11), None);
+        assert_eq!(scanout_buffer_age(false, NO_CONTENT_OWNER, 0, 7, 1), None);
+        assert_eq!(scanout_buffer_age(true, 7, 10, 7, 11), None);
     }
 }

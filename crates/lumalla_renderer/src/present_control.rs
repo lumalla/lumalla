@@ -583,9 +583,14 @@ impl RendererState {
                 } else {
                     OutputId::physical(PathBuf::new(), 0, name.clone())
                 };
+                let content_owner = self.alloc_output_content_owner();
                 self.outputs.insert(
                     name.clone(),
-                    OutputState::new(id, OutputPresentControl::new(token, refresh_mhz)),
+                    OutputState::new(
+                        id,
+                        OutputPresentControl::new(token, refresh_mhz),
+                        content_owner,
+                    ),
                 );
                 debug!("Added present control for output {name} token={token}");
             }
@@ -637,6 +642,11 @@ impl RendererState {
         let token = PRESENT_WAKE_TOKEN_BASE + self.next_present_wake_token;
         self.next_present_wake_token += 1;
         Ok(token)
+    }
+
+    pub(crate) fn alloc_output_content_owner(&mut self) -> u64 {
+        self.last_output_content_owner += 1;
+        self.last_output_content_owner
     }
 }
 

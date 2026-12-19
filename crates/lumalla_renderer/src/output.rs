@@ -402,6 +402,8 @@ pub struct OutputState {
     pub dirty: OutputDirty,
     /// Monotonic serial of the last successful GPU fill for this output.
     pub present_serial: u64,
+    /// Unique per `OutputState` instance (never reused); tags scanout buffers it fills.
+    pub content_owner: u64,
     /// Coalesced damage from recent presents (for buffer-age partial repair).
     pub damage_history: OutputDamageHistory,
 }
@@ -431,7 +433,7 @@ impl OutputDamageHistory {
 }
 
 impl OutputState {
-    pub fn new(id: OutputId, present: OutputPresentControl) -> Self {
+    pub fn new(id: OutputId, present: OutputPresentControl, content_owner: u64) -> Self {
         Self {
             id,
             physical: None,
@@ -439,6 +441,7 @@ impl OutputState {
             present,
             dirty: OutputDirty::default(),
             present_serial: 0,
+            content_owner,
             damage_history: OutputDamageHistory::default(),
         }
     }

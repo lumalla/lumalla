@@ -47,7 +47,7 @@ pub use crate::present_control::{
     CompletedFlipEffect, FlipSideEffects, PRESENT_WAKE_TOKEN_BASE, PRESENT_WAKE_TOKEN_COUNT,
     PresentTickResult, is_present_wake_token,
 };
-use crate::scanout_pool::{ScanoutBuffer, ScanoutBufferPool};
+use crate::scanout_pool::{NO_CONTENT_OWNER, ScanoutBuffer, ScanoutBufferPool, scanout_buffer_age};
 use crate::scene_backing::DamageRect;
 pub use crate::scene_backing::{
     CompositeMode, DamageRect as OutputDamageRect, UploadRect, buffer_damage_to_upload_rect,
@@ -375,6 +375,8 @@ pub struct RendererState {
     guides: Vec<Guide>,
     next_present_wake_token: u64,
     free_present_wake_tokens: Vec<u64>,
+    /// Last allocated [`OutputState::content_owner`].
+    last_output_content_owner: u64,
     /// Cached modeset-resolved present targets; invalidated on hotplug/config.
     cached_present_targets: Option<Vec<PresentTarget>>,
     /// Heap-stable queue pointer passed to DRM as page-flip `user_data`.
@@ -493,6 +495,7 @@ impl RendererState {
             guides: Vec::new(),
             next_present_wake_token: 0,
             free_present_wake_tokens: Vec::new(),
+            last_output_content_owner: NO_CONTENT_OWNER,
             cached_present_targets: None,
             flip_events: Box::new(FlipEventQueue::new()),
             surface_frames: HashMap::new(),
@@ -3776,6 +3779,7 @@ impl RendererState {
                     target.name.clone(),
                 ),
                 OutputPresentControl::new(token, target.refresh_mhz),
+                self.alloc_output_content_owner(),
             );
             output.physical = Some(physical_output);
             let planes = output.ensure_planes(
@@ -3822,6 +3826,7 @@ impl RendererState {
             let mut output = OutputState::new(
                 OutputId::virtual_output(name.to_string()),
                 OutputPresentControl::new(token, 60_000),
+                self.alloc_output_content_owner(),
             );
             let planes = output.ensure_primary_planes(0, 0, width, height);
             planes.primary.current = Some(buffer);
@@ -3935,11 +3940,11 @@ impl RendererState {
         // expand damage across missed presents and LOAD those pixels in place.
         // Never seed-copy from the live front buffer — layout changes / reads of the
         // KMS FB cause one-frame flicker on some laptop panels (esp. while scrolling).
-        let next_serial = self
+        let (next_serial, content_owner) = self
             .outputs
             .get(&target.name)
-            .map(|o| o.present_serial.wrapping_add(1))
-            .unwrap_or(1);
+            .map(|o| (o.present_serial.wrapping_add(1), o.content_owner))
+            .unwrap_or((1, NO_CONTENT_OWNER));
         let mut age_repaired = false;
         // History must record this frame's damage only (not the age-expanded rect).
         let frame_damage = match &composite_mode {
@@ -3947,11 +3952,13 @@ impl RendererState {
             CompositeMode::Full => None,
         };
         if let (Some(current), CompositeMode::Partial(_)) = (frame_damage, &composite_mode) {
-            let age = if buffer.fresh || buffer.content_serial == 0 {
-                None
-            } else {
-                Some(next_serial.wrapping_sub(buffer.content_serial))
-            };
+            let age = scanout_buffer_age(
+                buffer.fresh,
+                buffer.content_owner,
+                buffer.content_serial,
+                content_owner,
+                next_serial,
+            );
             if let Some(age) = age {
                 let history = self
                     .outputs
@@ -4178,6 +4185,7 @@ impl RendererState {
             let _ = self.flush_retired_textures();
             buffer.fresh = false;
             buffer.content_serial = next_serial;
+            buffer.content_owner = content_owner;
         }
         if let Some(output) = self.outputs.get_mut(&target.name) {
             output.present_serial = next_serial;
@@ -4625,6 +4633,8 @@ impl RendererState {
             .context("Vulkan missing for cursor FB upload")?;
         upload_bgra_to_image(vulkan, &buffer.dma_image, pixels, width, height)?;
         buffer.fresh = false;
+        buffer.content_serial = 0;
+        buffer.content_owner = NO_CONTENT_OWNER;
         Ok(buffer)
     }
 
