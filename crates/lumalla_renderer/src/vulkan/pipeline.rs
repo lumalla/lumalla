@@ -4,7 +4,7 @@ use anyhow::Context;
 use ash::vk;
 use log::debug;
 
-use super::{Device, RenderPass};
+use super::{Device, DeviceRef, RenderPass};
 
 /// Represents a Vulkan graphics pipeline.
 ///
@@ -16,7 +16,7 @@ pub struct GraphicsPipeline {
     /// The pipeline layout (defines descriptor sets and push constants)
     layout: vk::PipelineLayout,
     /// The device that owns this pipeline
-    device: ash::Device,
+    device: DeviceRef,
 }
 
 /// Represents a compiled shader module.
@@ -24,7 +24,7 @@ pub struct ShaderModule {
     /// The Vulkan shader module handle
     handle: vk::ShaderModule,
     /// The device that owns this shader module
-    device: ash::Device,
+    device: DeviceRef,
 }
 
 impl ShaderModule {
@@ -39,7 +39,7 @@ impl ShaderModule {
 
         Ok(Self {
             handle,
-            device: device.handle().clone(),
+            device: device.retain(),
         })
     }
 
@@ -245,7 +245,7 @@ impl<'a> GraphicsPipelineBuilder<'a> {
         Ok(GraphicsPipeline {
             handle,
             layout,
-            device: self.device.handle().clone(),
+            device: self.device.retain(),
         })
     }
 }

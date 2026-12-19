@@ -5,7 +5,9 @@ use std::ptr;
 use anyhow::Context;
 use ash::vk;
 
-use super::{CommandBufferRecorder, Device, DmaBufImage, Fence, PhysicalDevice, VulkanContext};
+use super::{
+    CommandBufferRecorder, Device, DeviceRef, DmaBufImage, Fence, PhysicalDevice, VulkanContext,
+};
 
 /// Downloads a rectangular region from a scanout image as tightly packed BGRA8 bytes.
 pub fn download_bgra_region(
@@ -154,7 +156,7 @@ struct DownloadStagingBuffer {
     memory: vk::DeviceMemory,
     size: vk::DeviceSize,
     coherent: bool,
-    device: ash::Device,
+    device: DeviceRef,
 }
 
 impl DownloadStagingBuffer {
@@ -204,7 +206,7 @@ impl DownloadStagingBuffer {
             memory,
             size,
             coherent,
-            device: device.handle().clone(),
+            device: device.retain(),
         })
     }
 

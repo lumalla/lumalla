@@ -4,7 +4,7 @@ use anyhow::Context;
 use ash::vk;
 use log::debug;
 
-use super::Device;
+use super::{Device, DeviceRef};
 
 /// Represents a descriptor set layout.
 ///
@@ -14,7 +14,7 @@ pub struct DescriptorSetLayout {
     /// The Vulkan descriptor set layout handle
     handle: vk::DescriptorSetLayout,
     /// The device that owns this layout
-    device: ash::Device,
+    device: DeviceRef,
 }
 
 impl DescriptorSetLayout {
@@ -38,7 +38,7 @@ impl DescriptorSetLayout {
 
         Ok(Self {
             handle,
-            device: device.handle().clone(),
+            device: device.retain(),
         })
     }
 
@@ -76,7 +76,7 @@ impl Drop for DescriptorSetLayout {
 /// Pool for allocating descriptor sets.
 pub struct DescriptorPool {
     handle: vk::DescriptorPool,
-    device: ash::Device,
+    device: DeviceRef,
 }
 
 impl DescriptorPool {
@@ -100,7 +100,7 @@ impl DescriptorPool {
 
         Ok(Self {
             handle,
-            device: device.handle().clone(),
+            device: device.retain(),
         })
     }
 

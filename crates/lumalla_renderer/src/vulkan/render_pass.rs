@@ -4,7 +4,7 @@ use anyhow::Context;
 use ash::vk;
 use log::debug;
 
-use super::Device;
+use super::{Device, DeviceRef};
 
 /// Represents a Vulkan render pass.
 ///
@@ -14,7 +14,7 @@ pub struct RenderPass {
     /// The Vulkan render pass handle
     handle: vk::RenderPass,
     /// The device that owns this render pass
-    device: ash::Device,
+    device: DeviceRef,
 }
 
 impl RenderPass {
@@ -74,7 +74,7 @@ impl RenderPass {
 
         Ok(Self {
             handle,
-            device: device.handle().clone(),
+            device: device.retain(),
         })
     }
 
@@ -181,7 +181,7 @@ impl RenderPass {
 
         Ok(Self {
             handle,
-            device: device.handle().clone(),
+            device: device.retain(),
         })
     }
 

@@ -6,15 +6,16 @@ use anyhow::Context;
 use ash::vk;
 use log::{debug, info};
 
-use super::PhysicalDevice;
+use super::{DeviceRef, InstanceRef, PhysicalDevice};
 
 /// Represents a Vulkan logical device and its queues.
 ///
 /// The logical device is the primary interface for interacting with the GPU.
 /// It holds the device handle and queue handles for submitting commands.
+/// The logical device itself is destroyed when the last [`DeviceRef`] is dropped.
 pub struct Device {
     /// The Vulkan logical device handle
-    handle: ash::Device,
+    handle: DeviceRef,
     /// DMA-BUF export via `VK_KHR_external_memory_fd`
     external_memory_fd: ash::khr::external_memory_fd::Device,
     /// DRM modifier queries via `VK_EXT_image_drm_format_modifier`
@@ -31,7 +32,7 @@ impl Device {
     /// This sets up:
     /// - A logical device with required features
     /// - A graphics queue for rendering commands
-    pub fn new(instance: &ash::Instance, physical_device: &PhysicalDevice) -> anyhow::Result<Self> {
+    pub fn new(instance: &InstanceRef, physical_device: &PhysicalDevice) -> anyhow::Result<Self> {
         let graphics_queue_family = physical_device.graphics_queue_family();
 
         // Queue creation info - we only need one graphics queue for now
@@ -132,7 +133,7 @@ impl Device {
         debug!("Got graphics queue from family {}", graphics_queue_family);
 
         Ok(Self {
-            handle: device,
+            handle: DeviceRef::new(device, instance.clone()),
             external_memory_fd,
             image_drm_format_modifier,
             graphics_queue,
@@ -142,6 +143,16 @@ impl Device {
 
     /// Returns the raw Vulkan device handle.
     pub fn handle(&self) -> &ash::Device {
+        &self.handle
+    }
+
+    /// Shared ownership of the logical device for objects created from it.
+    pub fn retain(&self) -> DeviceRef {
+        self.handle.clone()
+    }
+
+    /// The shared device handle, for identity checks.
+    pub fn device_ref(&self) -> &DeviceRef {
         &self.handle
     }
 
@@ -199,16 +210,5 @@ impl Device {
                 .queue_submit(self.graphics_queue, &[submit_info], fence)
         }
         .map_err(|err| anyhow::Error::new(err).context("Failed to submit to graphics queue"))
-    }
-}
-
-impl Drop for Device {
-    fn drop(&mut self) {
-        info!("Destroying Vulkan logical device");
-        unsafe {
-            // Wait for all operations to complete before destroying
-            let _ = self.handle.device_wait_idle();
-            self.handle.destroy_device(None);
-        }
     }
 }

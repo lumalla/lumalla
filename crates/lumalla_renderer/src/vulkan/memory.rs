@@ -6,13 +6,15 @@ use gpu_allocator::vulkan::{Allocation, Allocator, AllocatorCreateDesc};
 use gpu_allocator::{AllocationSizes, AllocatorDebugSettings};
 use log::{info, warn};
 
-use super::Device;
+use super::{Device, DeviceRef};
 
 /// Wrapper around gpu-allocator for Vulkan memory management.
 ///
 /// This provides efficient sub-allocation of GPU memory for images and buffers.
 pub struct MemoryAllocator {
     allocator: Allocator,
+    /// Declared after `allocator`: its drop frees memory blocks through this device.
+    _device: DeviceRef,
 }
 
 impl MemoryAllocator {
@@ -34,7 +36,10 @@ impl MemoryAllocator {
 
         info!("GPU memory allocator created");
 
-        Ok(Self { allocator })
+        Ok(Self {
+            allocator,
+            _device: device.retain(),
+        })
     }
 
     /// Returns a reference to the underlying allocator.

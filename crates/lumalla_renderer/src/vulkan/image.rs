@@ -6,7 +6,7 @@ use gpu_allocator::MemoryLocation;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc};
 use log::{debug, error};
 
-use super::{Device, MemoryAllocator};
+use super::{Device, DeviceRef, MemoryAllocator};
 
 /// Represents a Vulkan image with its memory allocation and view.
 ///
@@ -29,7 +29,7 @@ pub struct Image {
     /// Image extent (width, height)
     extent: vk::Extent2D,
     /// The device that owns this image
-    device: ash::Device,
+    device: DeviceRef,
 }
 
 impl Image {
@@ -101,7 +101,7 @@ impl Image {
             view,
             format,
             extent,
-            device: device.handle().clone(),
+            device: device.retain(),
         })
     }
 

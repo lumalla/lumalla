@@ -6,9 +6,11 @@ use anyhow::Context;
 use ash::vk;
 use log::{debug, info, warn};
 
+#[cfg(debug_assertions)]
+use super::owner::DebugUtils;
 use super::{
-    CommandPool, Device, Image, MemoryAllocator, PhysicalDevice, RenderPass, StagingBuffer,
-    StagingBufferPool,
+    CommandPool, Device, Image, InstanceRef, MemoryAllocator, PhysicalDevice, RenderPass,
+    StagingBuffer, StagingBufferPool,
 };
 
 /// Cap free-list length so in-flight frames cannot retain unbounded command buffers.
@@ -21,8 +23,8 @@ const MAX_FREE_COMMAND_BUFFERS: usize = 8;
 pub struct VulkanContext {
     /// The Vulkan function loader
     entry: ash::Entry,
-    /// The Vulkan instance
-    instance: ash::Instance,
+    /// The Vulkan instance (destroyed once this context and every device are gone)
+    instance: InstanceRef,
     /// The selected physical device (GPU)
     physical_device: PhysicalDevice,
     /// The logical device (must be dropped before instance)
@@ -39,15 +41,6 @@ pub struct VulkanContext {
     scanout_render_pass: Option<RenderPass>,
     /// Cached render pass for incremental scanout compositing (dropped before device).
     scanout_render_pass_load: Option<RenderPass>,
-    /// Debug messenger (only present in debug builds with validation layers)
-    #[cfg(debug_assertions)]
-    debug_utils: Option<DebugUtils>,
-}
-
-#[cfg(debug_assertions)]
-struct DebugUtils {
-    loader: ash::ext::debug_utils::Instance,
-    messenger: vk::DebugUtilsMessengerEXT,
 }
 
 impl VulkanContext {
@@ -172,6 +165,12 @@ impl VulkanContext {
         // Set up debug messenger in debug builds
         #[cfg(debug_assertions)]
         let debug_utils = Self::setup_debug_messenger(&entry, &instance);
+        let instance = InstanceRef::new(
+            entry.clone(),
+            instance,
+            #[cfg(debug_assertions)]
+            debug_utils,
+        );
 
         // Select a physical device (prefer the KMS card we will modeset on)
         let physical_device = PhysicalDevice::select(&instance, preferred_drm_path)?;
@@ -196,8 +195,6 @@ impl VulkanContext {
             staging_pool: Some(StagingBufferPool::new()),
             scanout_render_pass: None,
             scanout_render_pass_load: None,
-            #[cfg(debug_assertions)]
-            debug_utils,
         })
     }
 
@@ -354,11 +351,18 @@ impl VulkanContext {
     }
 
     /// Return staging buffers to the pool after GPU work that referenced them completed.
+    ///
+    /// Buffers from another device are dropped instead of pooled.
     pub fn release_staging_many(&mut self, buffers: impl IntoIterator<Item = StagingBuffer>) {
+        let device = self.device().retain();
         self.staging_pool
             .as_mut()
             .expect("Staging pool should always be present while VulkanContext is alive")
-            .release_many(buffers);
+            .release_many(
+                buffers
+                    .into_iter()
+                    .filter(|buffer| buffer.device_ref().same_device(&device)),
+            );
     }
 
     /// Free command buffers allocated from the graphics pool (not returned to the reuse list).
@@ -424,6 +428,12 @@ impl VulkanContext {
 
 impl Drop for VulkanContext {
     fn drop(&mut self) {
+        // Objects created from this device may outlive the context, but command
+        // buffers die with the pool below, so no submitted work may still be running.
+        if let Some(device) = self.device.as_ref() {
+            let _ = device.wait_idle();
+        }
+
         drop(self.scanout_render_pass_load.take());
         drop(self.scanout_render_pass.take());
 
@@ -446,24 +456,11 @@ impl Drop for VulkanContext {
         }
         self.staging_pool = None;
 
-        // Memory allocator must be destroyed before device
-        // (gpu-allocator handles cleanup internally, but we drop it explicitly)
         drop(self.memory_allocator.take());
 
-        // Device must be destroyed before instance
+        // Releases this context's share of the device; the device and instance are
+        // destroyed once no object created from them remains.
         drop(self.device.take());
-
-        unsafe {
-            #[cfg(debug_assertions)]
-            if let Some(ref debug_utils) = self.debug_utils {
-                debug_utils
-                    .loader
-                    .destroy_debug_utils_messenger(debug_utils.messenger, None);
-            }
-
-            self.instance.destroy_instance(None);
-        }
-        info!("Vulkan instance destroyed");
     }
 }
 

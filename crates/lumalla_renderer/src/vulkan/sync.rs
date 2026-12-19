@@ -4,7 +4,7 @@ use anyhow::Context;
 use ash::vk;
 use log::debug;
 
-use super::Device;
+use super::{Device, DeviceRef};
 
 /// A Vulkan fence for CPU-GPU synchronization.
 ///
@@ -14,7 +14,7 @@ pub struct Fence {
     /// The Vulkan fence handle
     handle: vk::Fence,
     /// The device that owns this fence
-    device: ash::Device,
+    device: DeviceRef,
 }
 
 impl Fence {
@@ -38,7 +38,7 @@ impl Fence {
 
         Ok(Self {
             handle,
-            device: device.handle().clone(),
+            device: device.retain(),
         })
     }
 
@@ -103,7 +103,7 @@ pub struct Semaphore {
     /// The Vulkan semaphore handle
     handle: vk::Semaphore,
     /// The device that owns this semaphore
-    device: ash::Device,
+    device: DeviceRef,
 }
 
 impl Semaphore {
@@ -118,7 +118,7 @@ impl Semaphore {
 
         Ok(Self {
             handle,
-            device: device.handle().clone(),
+            device: device.retain(),
         })
     }
 

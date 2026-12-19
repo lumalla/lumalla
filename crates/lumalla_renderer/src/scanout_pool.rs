@@ -1,9 +1,9 @@
 //! Reusable scanout buffers: Vulkan images (optionally exported as DRM FBs).
 
 use std::collections::HashMap;
-use std::mem::ManuallyDrop;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use anyhow::Context;
 use ash::vk;
@@ -48,15 +48,15 @@ pub(crate) struct ScanoutBufferKey {
 
 /// A scanout target with persistent Vulkan resources, and an optional DRM FB for KMS.
 ///
-/// Vulkan requires `VkFramebuffer` to be destroyed before the `VkImageView` it
-/// references, and GPU work must finish before either. [`Drop`] tears fields down
-/// in that order via [`ManuallyDrop`] — do not rely on declaration order.
+/// Vulkan lifetimes are enforced by ownership rather than field order: the
+/// framebuffer holds a share of `dma_image`, and recorded GPU work holds shares
+/// of both until its fence signals.
 pub(crate) struct ScanoutBuffer {
     pub key: ScanoutBufferKey,
     /// Present for physical/KMS outputs; `None` for virtual outputs.
-    pub drm_fb: ManuallyDrop<Option<DrmFramebuffer>>,
-    pub dma_image: ManuallyDrop<DmaBufImage>,
-    pub framebuffer: ManuallyDrop<Framebuffer>,
+    pub drm_fb: Option<DrmFramebuffer>,
+    pub dma_image: Rc<DmaBufImage>,
+    pub framebuffer: Rc<Framebuffer>,
     /// True until the first GPU upload fills the buffer.
     pub fresh: bool,
     /// Present serial last written into this buffer (`0` = never filled).
@@ -64,26 +64,12 @@ pub(crate) struct ScanoutBuffer {
     /// [`crate::output::OutputState::content_owner`] that wrote `content_serial`.
     pub content_owner: u64,
     /// GPU work that must finish before flip or reuse.
-    pub gpu_pending: ManuallyDrop<Option<crate::vulkan::PendingGpuSubmit>>,
+    pub gpu_pending: Option<crate::vulkan::PendingGpuSubmit>,
 }
 
 impl ScanoutBuffer {
     pub fn drm_fb_id(&self) -> Option<u32> {
         self.drm_fb.as_ref().map(|fb| fb.id())
-    }
-}
-
-impl Drop for ScanoutBuffer {
-    fn drop(&mut self) {
-        // SAFETY: each ManuallyDrop field is dropped exactly once here and not
-        // touched afterward. Order matters for Vulkan object lifetimes:
-        // pending GPU work → framebuffer → DRM FB → image/view/memory.
-        unsafe {
-            ManuallyDrop::drop(&mut self.gpu_pending);
-            ManuallyDrop::drop(&mut self.framebuffer);
-            ManuallyDrop::drop(&mut self.drm_fb);
-            ManuallyDrop::drop(&mut self.dma_image);
-        }
     }
 }
 
@@ -163,23 +149,24 @@ fn create_image_and_framebuffer(
     width: u32,
     height: u32,
     format: vk::Format,
-) -> anyhow::Result<(DmaBufImage, Framebuffer)> {
-    let dma_image = DmaBufImage::allocate(
-        vulkan.device(),
-        vulkan.physical_device(),
-        width,
-        height,
-        format,
-    )
-    .context("Failed to allocate exportable scanout image")?;
+) -> anyhow::Result<(Rc<DmaBufImage>, Rc<Framebuffer>)> {
+    let dma_image = Rc::new(
+        DmaBufImage::allocate(
+            vulkan.device(),
+            vulkan.physical_device(),
+            width,
+            height,
+            format,
+        )
+        .context("Failed to allocate exportable scanout image")?,
+    );
 
     vulkan.ensure_scanout_render_pass()?;
     let render_pass = vulkan.scanout_render_pass()?;
-    let device = vulkan.device();
     let framebuffer =
-        Framebuffer::from_view(device, render_pass, dma_image.view(), dma_image.extent())
+        Framebuffer::for_dma_image(vulkan.device(), render_pass, Rc::clone(&dma_image))
             .context("Failed to create scanout framebuffer")?;
-    Ok((dma_image, framebuffer))
+    Ok((dma_image, Rc::new(framebuffer)))
 }
 
 fn create_kms_scanout_buffer(
@@ -216,13 +203,13 @@ fn create_kms_scanout_buffer(
             height,
             fourcc,
         },
-        drm_fb: ManuallyDrop::new(Some(drm_fb)),
-        dma_image: ManuallyDrop::new(dma_image),
-        framebuffer: ManuallyDrop::new(framebuffer),
+        drm_fb: Some(drm_fb),
+        dma_image,
+        framebuffer,
         fresh: true,
         content_serial: 0,
         content_owner: NO_CONTENT_OWNER,
-        gpu_pending: ManuallyDrop::new(None),
+        gpu_pending: None,
     })
 }
 
@@ -241,13 +228,13 @@ fn create_virtual_scanout_buffer(
             height,
             fourcc,
         },
-        drm_fb: ManuallyDrop::new(None),
-        dma_image: ManuallyDrop::new(dma_image),
-        framebuffer: ManuallyDrop::new(framebuffer),
+        drm_fb: None,
+        dma_image,
+        framebuffer,
         fresh: true,
         content_serial: 0,
         content_owner: NO_CONTENT_OWNER,
-        gpu_pending: ManuallyDrop::new(None),
+        gpu_pending: None,
     })
 }
 

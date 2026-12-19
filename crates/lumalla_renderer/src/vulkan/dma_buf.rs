@@ -6,7 +6,7 @@ use anyhow::Context;
 use ash::vk;
 use log::debug;
 
-use super::{Device, PhysicalDevice};
+use super::{Device, DeviceRef, PhysicalDevice};
 
 /// The DRM_FORMAT_MOD_LINEAR modifier value.
 pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
@@ -38,7 +38,7 @@ pub struct DmaBufImage {
     offset: u32,
     /// Byte size of plane 0 (from subresource layout); used for PipeWire maxsize.
     size: u32,
-    device: ash::Device,
+    device: DeviceRef,
     external_memory_fd: ash::khr::external_memory_fd::Device,
 }
 
@@ -265,7 +265,7 @@ impl DmaBufImage {
             stride,
             offset,
             size,
-            device: device.handle().clone(),
+            device: device.retain(),
             external_memory_fd: device.external_memory_fd().clone(),
         })
     }
@@ -416,7 +416,7 @@ impl DmaBufImage {
             stride,
             offset: offset as u32,
             size: stride.saturating_mul(height),
-            device: device.handle().clone(),
+            device: device.retain(),
             external_memory_fd: device.external_memory_fd().clone(),
         })
     }
@@ -452,6 +452,10 @@ impl DmaBufImage {
     /// Byte size of memory plane 0 (for PipeWire / importer maxsize).
     pub fn size(&self) -> u32 {
         self.size
+    }
+
+    pub(crate) fn device_ref(&self) -> &DeviceRef {
+        &self.device
     }
 
     /// DRM fourcc matching this Vulkan format, if known.

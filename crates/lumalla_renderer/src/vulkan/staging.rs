@@ -5,7 +5,7 @@ use std::ptr;
 use anyhow::Context;
 use ash::vk;
 
-use super::{Device, PhysicalDevice};
+use super::{Device, DeviceRef, PhysicalDevice};
 use crate::scene_backing::UploadRect;
 
 /// Minimum capacity for a pooled staging allocation (avoids tiny buffer churn).
@@ -20,7 +20,7 @@ pub struct StagingBuffer {
     capacity: vk::DeviceSize,
     mapped: *mut std::ffi::c_void,
     coherent: bool,
-    device: ash::Device,
+    device: DeviceRef,
 }
 
 // Staging is only touched on the render thread; the raw mapped pointer is not shared.
@@ -33,6 +33,10 @@ impl StagingBuffer {
 
     pub fn capacity(&self) -> vk::DeviceSize {
         self.capacity
+    }
+
+    pub(crate) fn device_ref(&self) -> &DeviceRef {
+        &self.device
     }
 
     fn allocate(
@@ -98,7 +102,7 @@ impl StagingBuffer {
             capacity,
             mapped,
             coherent,
-            device: device.handle().clone(),
+            device: device.retain(),
         })
     }
 

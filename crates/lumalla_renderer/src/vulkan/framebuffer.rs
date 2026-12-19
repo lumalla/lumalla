@@ -1,10 +1,12 @@
 //! Framebuffer management
 
+use std::rc::Rc;
+
 use anyhow::Context;
 use ash::vk;
 use log::debug;
 
-use super::{Device, Image, RenderPass};
+use super::{Device, DeviceRef, DmaBufImage, Image, RenderPass};
 
 /// Represents a Vulkan framebuffer.
 ///
@@ -16,7 +18,9 @@ pub struct Framebuffer {
     /// The extent (width, height) of the framebuffer
     extent: vk::Extent2D,
     /// The device that owns this framebuffer
-    device: ash::Device,
+    device: DeviceRef,
+    /// Keeps the attachment view alive for as long as this framebuffer references it.
+    attachment: Option<Rc<DmaBufImage>>,
 }
 
 impl Framebuffer {
@@ -37,9 +41,24 @@ impl Framebuffer {
         )
     }
 
+    /// Creates a framebuffer that owns a share of its DMA-BUF color attachment.
+    ///
+    /// The image cannot be destroyed before this framebuffer, regardless of the
+    /// order in which their owners drop them.
+    pub fn for_dma_image(
+        device: &Device,
+        render_pass: &RenderPass,
+        image: Rc<DmaBufImage>,
+    ) -> anyhow::Result<Self> {
+        let mut framebuffer = Self::from_view(device, render_pass, image.view(), image.extent())?;
+        framebuffer.attachment = Some(image);
+        Ok(framebuffer)
+    }
+
     /// Creates a framebuffer from an existing image view and extent.
     ///
-    /// Used for scanout targets such as [`super::DmaBufImage`].
+    /// The caller must keep `image_view` alive for the framebuffer's lifetime;
+    /// prefer [`Self::for_dma_image`] where possible.
     pub fn from_view(
         device: &Device,
         render_pass: &RenderPass,
@@ -63,7 +82,8 @@ impl Framebuffer {
         Ok(Self {
             handle,
             extent,
-            device: device.handle().clone(),
+            device: device.retain(),
+            attachment: None,
         })
     }
 
@@ -75,6 +95,15 @@ impl Framebuffer {
     /// Returns the framebuffer extent (width, height).
     pub fn extent(&self) -> vk::Extent2D {
         self.extent
+    }
+
+    /// The DMA-BUF attachment owned by this framebuffer, if any.
+    pub fn attachment(&self) -> Option<&Rc<DmaBufImage>> {
+        self.attachment.as_ref()
+    }
+
+    pub(crate) fn device_ref(&self) -> &DeviceRef {
+        &self.device
     }
 }
 

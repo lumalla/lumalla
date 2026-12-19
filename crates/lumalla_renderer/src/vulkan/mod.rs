@@ -13,6 +13,7 @@ mod gpu_compositor;
 mod image;
 mod instance;
 mod memory;
+mod owner;
 mod physical_device;
 mod pipeline;
 mod render_pass;
@@ -41,6 +42,7 @@ pub use gpu_compositor::{
 pub use image::Image;
 pub use instance::VulkanContext;
 pub use memory::MemoryAllocator;
+pub use owner::{DeviceRef, InstanceRef};
 pub use physical_device::PhysicalDevice;
 pub use pipeline::{GraphicsPipeline, GraphicsPipelineBuilder, ShaderModule};
 pub use render_pass::RenderPass;

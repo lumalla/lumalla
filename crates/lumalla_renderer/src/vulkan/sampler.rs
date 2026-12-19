@@ -4,11 +4,11 @@ use anyhow::Context;
 use ash::vk;
 use log::debug;
 
-use super::Device;
+use super::{Device, DeviceRef};
 
 pub struct Sampler {
     handle: vk::Sampler,
-    device: ash::Device,
+    device: DeviceRef,
 }
 
 impl Sampler {
@@ -37,7 +37,7 @@ impl Sampler {
 
         Ok(Self {
             handle,
-            device: device.handle().clone(),
+            device: device.retain(),
         })
     }
 

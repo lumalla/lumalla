@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -439,33 +438,20 @@ pub struct ScreencastDmaExport {
     pub modifier: u64,
 }
 
-/// Screencast capture slot. [`Drop`] destroys Vulkan objects in a safe order via
-/// [`ManuallyDrop`] (pending GPU work → framebuffer → image → export fd).
+/// Screencast capture slot. The framebuffer and any in-flight GPU work hold
+/// their own shares of `image`, so field drop order does not matter.
 struct ScreencastDmaSlot {
-    image: ManuallyDrop<DmaBufImage>,
-    framebuffer: ManuallyDrop<Framebuffer>,
+    image: Rc<DmaBufImage>,
+    framebuffer: Rc<Framebuffer>,
     /// Original export fd kept alive for the image memory.
-    _export_fd: ManuallyDrop<OwnedFd>,
+    _export_fd: OwnedFd,
     in_use: bool,
     /// True until the first GPU fill (layout still UNDEFINED).
     fresh: bool,
     /// In-flight GPU fill; must complete before PipeWire queues the buffer.
-    gpu_pending: ManuallyDrop<Option<crate::vulkan::PendingGpuSubmit>>,
+    gpu_pending: Option<crate::vulkan::PendingGpuSubmit>,
     /// Content serial last written into this slot (for unchanged-frame skip).
     content_serial: Option<u64>,
-}
-
-impl Drop for ScreencastDmaSlot {
-    fn drop(&mut self) {
-        // SAFETY: each ManuallyDrop field is dropped exactly once here.
-        // Order: finish GPU work, then FB (references image view), then image, then fd.
-        unsafe {
-            ManuallyDrop::drop(&mut self.gpu_pending);
-            ManuallyDrop::drop(&mut self.framebuffer);
-            ManuallyDrop::drop(&mut self.image);
-            ManuallyDrop::drop(&mut self._export_fd);
-        }
-    }
 }
 
 fn dup_owned_fd(fd: RawFd) -> anyhow::Result<OwnedFd> {
@@ -701,7 +687,7 @@ impl RendererState {
         // Attach the epoch opened before recording first so a failure finishing the
         // previous submit cannot drop tracking for textures this batch still samples.
         let previous = buffer.gpu_pending.take();
-        *buffer.gpu_pending = Some(pending.with_texture_epoch(texture_epoch));
+        buffer.gpu_pending = Some(pending.with_texture_epoch(texture_epoch));
         if let Some(previous) = previous {
             self.finish_gpu_pending(previous)?;
         }
@@ -1549,21 +1535,17 @@ impl RendererState {
                 .vulkan
                 .as_ref()
                 .context("Vulkan is not initialized for screenshot capture")?;
-            let (format, image_ptr) = {
-                let current = self
-                    .outputs
-                    .get(&region.name)
-                    .and_then(|o| o.primary())
-                    .and_then(|p| p.current.as_ref())
-                    .context("primary buffer missing during capture")?;
-                (
-                    current.dma_image.format(),
-                    &*current.dma_image as *const DmaBufImage,
-                )
-            };
+            let image = self
+                .outputs
+                .get(&region.name)
+                .and_then(|o| o.primary())
+                .and_then(|p| p.current.as_ref())
+                .map(|current| Rc::clone(&current.dma_image))
+                .context("primary buffer missing during capture")?;
+            let format = image.format();
             let bgra = download_bgra_region(
                 vulkan,
-                unsafe { &*image_ptr },
+                &image,
                 region.fb_x,
                 region.fb_y,
                 region.fb_w,
@@ -1683,13 +1665,10 @@ impl RendererState {
                 if chosen_modifier.is_none() {
                     chosen_modifier = Some(image.modifier());
                 }
-                let framebuffer = Framebuffer::from_view(
-                    vulkan.device(),
-                    render_pass,
-                    image.view(),
-                    image.extent(),
-                )
-                .with_context(|| format!("create screencast framebuffer {index}"))?;
+                let image = Rc::new(image);
+                let framebuffer =
+                    Framebuffer::for_dma_image(vulkan.device(), render_pass, Rc::clone(&image))
+                        .with_context(|| format!("create screencast framebuffer {index}"))?;
                 let export_fd = image
                     .export_dma_buf()
                     .context("export screencast DMA-BUF")?;
@@ -1707,12 +1686,12 @@ impl RendererState {
                 };
                 exports.push(info);
                 slots.push(ScreencastDmaSlot {
-                    image: ManuallyDrop::new(image),
-                    framebuffer: ManuallyDrop::new(framebuffer),
-                    _export_fd: ManuallyDrop::new(export_fd),
+                    image,
+                    framebuffer: Rc::new(framebuffer),
+                    _export_fd: export_fd,
                     in_use: false,
                     fresh: true,
-                    gpu_pending: ManuallyDrop::new(None),
+                    gpu_pending: None,
                     content_serial: None,
                 });
             }
@@ -1818,55 +1797,35 @@ impl RendererState {
         let mut pending_epoch = Some(texture_epoch);
         let result = (|| -> anyhow::Result<()> {
             // Clear so multi-region / partial coverage never leaves framebuffer garbage.
+            let dst = {
+                let slots = self
+                    .screencast_buffers
+                    .get(&stream_id)
+                    .context("screencast buffers missing")?;
+                let slot = slots
+                    .get(index)
+                    .context("screencast buffer index out of range")?;
+                Rc::clone(&slot.image)
+            };
             {
-                let dst_ptr = {
-                    let slots = self
-                        .screencast_buffers
-                        .get(&stream_id)
-                        .context("screencast buffers missing")?;
-                    let slot = slots
-                        .get(index)
-                        .context("screencast buffer index out of range")?;
-                    &*slot.image as *const DmaBufImage
-                };
                 let vulkan = self
                     .vulkan
                     .as_mut()
                     .context("Vulkan missing for screencast clear")?;
-                unsafe {
-                    clear_dma_image_color(
-                        vulkan,
-                        &mut batch,
-                        &*dst_ptr,
-                        fresh,
-                        [0.0, 0.0, 0.0, 1.0],
-                    )?;
-                }
+                clear_dma_image_color(vulkan, &mut batch, &dst, fresh, [0.0, 0.0, 0.0, 1.0])?;
             }
 
             let mut first = false; // dest already defined after clear
             let src_w = width as u32;
             let src_h = height as u32;
             for region in &regions {
-                let src_ptr = {
-                    let current = self
-                        .outputs
-                        .get(&region.name)
-                        .and_then(|o| o.primary())
-                        .and_then(|p| p.current.as_ref())
-                        .with_context(|| format!("missing primary buffer {}", region.name))?;
-                    &*current.dma_image as *const DmaBufImage
-                };
-                let dst_ptr = {
-                    let slots = self
-                        .screencast_buffers
-                        .get(&stream_id)
-                        .context("screencast buffers missing")?;
-                    let slot = slots
-                        .get(index)
-                        .context("screencast buffer index out of range")?;
-                    &*slot.image as *const DmaBufImage
-                };
+                let src = self
+                    .outputs
+                    .get(&region.name)
+                    .and_then(|o| o.primary())
+                    .and_then(|p| p.current.as_ref())
+                    .map(|current| Rc::clone(&current.dma_image))
+                    .with_context(|| format!("missing primary buffer {}", region.name))?;
                 let dest_x =
                     (u64::from(region.dest_x) * u64::from(out_w) / u64::from(src_w.max(1))) as u32;
                 let dest_y =
@@ -1881,24 +1840,21 @@ impl RendererState {
                     .vulkan
                     .as_mut()
                     .context("Vulkan missing for screencast blit")?;
-                // Safety: both images are owned by self and live for this call.
-                unsafe {
-                    blit_image_region(
-                        vulkan,
-                        &mut batch,
-                        &*src_ptr,
-                        &*dst_ptr,
-                        region.fb_x,
-                        region.fb_y,
-                        region.fb_w,
-                        region.fb_h,
-                        dest_x,
-                        dest_y,
-                        dest_w,
-                        dest_h,
-                        first,
-                    )?;
-                }
+                blit_image_region(
+                    vulkan,
+                    &mut batch,
+                    &src,
+                    &dst,
+                    region.fb_x,
+                    region.fb_y,
+                    region.fb_w,
+                    region.fb_h,
+                    dest_x,
+                    dest_y,
+                    dest_w,
+                    dest_h,
+                    first,
+                )?;
                 first = false;
             }
 
@@ -1945,7 +1901,7 @@ impl RendererState {
                     )?;
                     batch.ensure_recording(vulkan)?;
                     let render_pass = vulkan.scanout_render_pass_load()?;
-                    let (image_ptr, fb_ptr) = {
+                    let framebuffer = {
                         let slots = self
                             .screencast_buffers
                             .get(&stream_id)
@@ -1953,28 +1909,22 @@ impl RendererState {
                         let slot = slots
                             .get(index)
                             .context("screencast buffer index out of range")?;
-                        (
-                            &*slot.image as *const DmaBufImage,
-                            &*slot.framebuffer as *const Framebuffer,
-                        )
+                        Rc::clone(&slot.framebuffer)
                     };
-                    // Safety: owned by self for this call.
-                    unsafe {
-                        overlay_cursor_on_image(
-                            vulkan,
-                            &mut batch,
-                            &compositor,
-                            &self.gpu.surface_textures,
-                            render_pass,
-                            &*image_ptr,
-                            &*fb_ptr,
-                            out_w,
-                            out_h,
-                            self.cursor_state.draw_ref(),
-                            dest_px,
-                            dest_py,
-                        )?;
-                    }
+                    overlay_cursor_on_image(
+                        vulkan,
+                        &mut batch,
+                        &compositor,
+                        &self.gpu.surface_textures,
+                        render_pass,
+                        &dst,
+                        &framebuffer,
+                        out_w,
+                        out_h,
+                        self.cursor_state.draw_ref(),
+                        dest_px,
+                        dest_py,
+                    )?;
                     self.gpu
                         .surface_textures
                         .release_acquired_dmabufs(vulkan, &mut batch)?;
@@ -2132,7 +2082,7 @@ impl RendererState {
                         vk::ImageLayout::GENERAL
                     };
 
-                    let (image_ptr, fb_ptr) = {
+                    let (image, framebuffer) = {
                         let slots = self
                             .screencast_buffers
                             .get(&stream_id)
@@ -2140,10 +2090,7 @@ impl RendererState {
                         let slot = slots
                             .get(index)
                             .context("screencast buffer index out of range")?;
-                        (
-                            &*slot.image as *const DmaBufImage,
-                            &*slot.framebuffer as *const Framebuffer,
-                        )
+                        (Rc::clone(&slot.image), Rc::clone(&slot.framebuffer))
                     };
 
                     let cursor = if draw_cursor {
@@ -2151,30 +2098,26 @@ impl RendererState {
                     } else {
                         CursorDraw::Hidden
                     };
-                    // Safety: both are owned by self for this call.
-                    unsafe {
-                        let linear_filter =
-                            dest_width < width as u32 || dest_height < height as u32;
-                        composite_layers_to_image(
-                            vulkan,
-                            &mut batch,
-                            &compositor,
-                            &self.gpu.surface_textures,
-                            render_pass,
-                            &*image_ptr,
-                            &*fb_ptr,
-                            image_old_layout,
-                            dest_width,
-                            dest_height,
-                            [0.0, 0.0, 0.0, 0.0],
-                            &view,
-                            &frame_layers,
-                            cursor,
-                            dest_px,
-                            dest_py,
-                            linear_filter,
-                        )?;
-                    }
+                    let linear_filter = dest_width < width as u32 || dest_height < height as u32;
+                    composite_layers_to_image(
+                        vulkan,
+                        &mut batch,
+                        &compositor,
+                        &self.gpu.surface_textures,
+                        render_pass,
+                        &image,
+                        &framebuffer,
+                        image_old_layout,
+                        dest_width,
+                        dest_height,
+                        [0.0, 0.0, 0.0, 0.0],
+                        &view,
+                        &frame_layers,
+                        cursor,
+                        dest_px,
+                        dest_py,
+                        linear_filter,
+                    )?;
                     self.gpu
                         .surface_textures
                         .release_acquired_dmabufs(vulkan, &mut batch)?;
@@ -2239,7 +2182,7 @@ impl RendererState {
         {
             // Attach the pre-opened epoch before finishing prior work so tracking
             // cannot be dropped while this batch's textures are still live.
-            *slot.gpu_pending = Some(pending.with_texture_epoch(texture_epoch));
+            slot.gpu_pending = Some(pending.with_texture_epoch(texture_epoch));
             slot.in_use = true;
             slot.fresh = false;
             slot.content_serial = Some(serial);
@@ -2301,7 +2244,7 @@ impl RendererState {
             .vulkan
             .as_ref()
             .context("Vulkan missing for window MemFd readback")?;
-        let image_ptr = {
+        let image = {
             let slots = self
                 .screencast_buffers
                 .get(&stream_id)
@@ -2309,10 +2252,9 @@ impl RendererState {
             let slot = slots
                 .get(index)
                 .context("screencast buffer index out of range")?;
-            &*slot.image as *const DmaBufImage
+            Rc::clone(&slot.image)
         };
-        let bgra =
-            unsafe { download_bgra_region(vulkan, &*image_ptr, 0, 0, dest_width, dest_height)? };
+        let bgra = download_bgra_region(vulkan, &image, 0, 0, dest_width, dest_height)?;
 
         self.release_screencast_buffer(stream_id, index);
 
@@ -2385,7 +2327,7 @@ impl RendererState {
             .vulkan
             .as_ref()
             .context("Vulkan missing for screencast MemFd readback")?;
-        let image_ptr = {
+        let image = {
             let slots = self
                 .screencast_buffers
                 .get(&stream_id)
@@ -2393,11 +2335,9 @@ impl RendererState {
             let slot = slots
                 .get(index)
                 .context("screencast buffer index out of range")?;
-            &*slot.image as *const DmaBufImage
+            Rc::clone(&slot.image)
         };
-        // Safety: image is owned by self and lives for this call.
-        let bgra =
-            unsafe { download_bgra_region(vulkan, &*image_ptr, 0, 0, dest_width, dest_height)? };
+        let bgra = download_bgra_region(vulkan, &image, 0, 0, dest_width, dest_height)?;
 
         self.release_screencast_buffer(stream_id, index);
 
@@ -2520,7 +2460,7 @@ impl RendererState {
                         .get_mut(&stream_id)
                         .and_then(|slots| slots.get_mut(index))
                     {
-                        *slot.gpu_pending = Some(still);
+                        slot.gpu_pending = Some(still);
                     } else {
                         // Slot gone while still pending — finish so textures can retire.
                         self.finish_gpu_pending(still)?;

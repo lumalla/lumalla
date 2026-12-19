@@ -19,7 +19,8 @@ const WL_SHM_FORMAT_XRGB8888: u32 = 1;
 const WL_SHM_FORMAT_ARGB8888: u32 = 0;
 
 use super::{
-    CommandBufferRecorder, DescriptorPool, DescriptorSetLayout, Device, DmaBufImage, Fence,
+    CommandBufferRecorder, DescriptorPool, DescriptorSetLayout, Device, DeviceRef, DmaBufImage,
+    Fence,
     Framebuffer, GraphicsPipeline, GraphicsPipelineBuilder, Image, MemoryAllocator, RenderPass,
     Sampler, ShaderModule, StagingBuffer, VulkanContext, drm_fourcc_to_vulkan,
 };
@@ -32,11 +33,19 @@ const CURSOR_TEXTURE_KEY: (u32, u32) = (u32::MAX, u32::MAX);
 /// Synthetic owner id for guide label textures (`surface_id` = guide index).
 const GUIDE_LABEL_OWNER: u32 = u32::MAX - 1;
 
+/// Image or framebuffer referenced by recorded commands; kept alive until the
+/// submit that uses it has finished on the GPU.
+enum RetainedResource {
+    Image(Rc<DmaBufImage>),
+    Framebuffer(Rc<Framebuffer>),
+}
+
 /// Batched GPU work for one present/screencast submit: one reusable command buffer.
 pub struct GpuWorkBatch {
     /// Begun primary command buffer; ended on [`Self::submit`].
     command_buffer: Option<vk::CommandBuffer>,
     staging: Vec<StagingBuffer>,
+    retained: Vec<RetainedResource>,
 }
 
 impl GpuWorkBatch {
@@ -44,7 +53,52 @@ impl GpuWorkBatch {
         Self {
             command_buffer: None,
             staging: Vec::new(),
+            retained: Vec::new(),
         }
+    }
+
+    /// Keep `image` alive until this batch's GPU work completes.
+    ///
+    /// Call before recording any command that references it. Fails when the image
+    /// was created on a different logical device than `vulkan`.
+    pub fn retain_image(
+        &mut self,
+        vulkan: &VulkanContext,
+        image: &Rc<DmaBufImage>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            image.device_ref().same_device(vulkan.device().device_ref()),
+            "DMA-BUF image belongs to a different Vulkan device"
+        );
+        let already = self.retained.iter().any(
+            |resource| matches!(resource, RetainedResource::Image(held) if Rc::ptr_eq(held, image)),
+        );
+        if !already {
+            self.retained.push(RetainedResource::Image(Rc::clone(image)));
+        }
+        Ok(())
+    }
+
+    /// Keep `framebuffer` (and its attachment) alive until this batch's GPU work completes.
+    pub fn retain_framebuffer(
+        &mut self,
+        vulkan: &VulkanContext,
+        framebuffer: &Rc<Framebuffer>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            framebuffer
+                .device_ref()
+                .same_device(vulkan.device().device_ref()),
+            "Framebuffer belongs to a different Vulkan device"
+        );
+        let already = self.retained.iter().any(|resource| {
+            matches!(resource, RetainedResource::Framebuffer(held) if Rc::ptr_eq(held, framebuffer))
+        });
+        if !already {
+            self.retained
+                .push(RetainedResource::Framebuffer(Rc::clone(framebuffer)));
+        }
+        Ok(())
     }
 
     /// Ensure a one-time primary command buffer is begun and return its handle.
@@ -92,6 +146,7 @@ impl GpuWorkBatch {
             vulkan.release_command_buffers([command_buffer]);
         }
         vulkan.release_staging_many(self.staging.drain(..));
+        self.retained.clear();
     }
 
     /// Ends recording and submits all work with a single fence (does not wait).
@@ -126,16 +181,25 @@ impl GpuWorkBatch {
             fence: Some(fence),
             command_buffers: vec![command_buffer],
             staging: std::mem::take(&mut self.staging),
+            retained: std::mem::take(&mut self.retained),
+            device: Some(vulkan.device().retain()),
             texture_epoch: None,
         })
     }
 }
 
 /// In-flight GPU work that must complete before a scanout buffer is flipped or reused.
+///
+/// Owns a share of every image/framebuffer the work references, so dropping their
+/// other owners (scanout pool, output teardown, screencast slots) cannot free them
+/// early. [`Drop`] waits for the fence before releasing them.
 pub struct PendingGpuSubmit {
     fence: Option<Fence>,
     command_buffers: Vec<vk::CommandBuffer>,
     staging: Vec<StagingBuffer>,
+    retained: Vec<RetainedResource>,
+    /// Device whose command pool `command_buffers` came from.
+    device: Option<DeviceRef>,
     /// Texture-cache epoch from [`SurfaceTextureCache::begin_submit`], if tracked.
     texture_epoch: Option<u64>,
 }
@@ -146,8 +210,27 @@ impl PendingGpuSubmit {
             fence: None,
             command_buffers: Vec::new(),
             staging: Vec::new(),
+            retained: Vec::new(),
+            device: None,
             texture_epoch: None,
         }
+    }
+
+    /// Return pooled resources to `vulkan` once the GPU no longer uses them.
+    fn release_resources(&mut self, vulkan: &mut VulkanContext) {
+        let same_device = self
+            .device
+            .as_ref()
+            .is_none_or(|device| device.same_device(vulkan.device().device_ref()));
+        if same_device {
+            vulkan.release_command_buffers(self.command_buffers.drain(..));
+        } else {
+            // Allocated from a context that is gone; its pool (destroyed after a
+            // device wait-idle) already freed them.
+            self.command_buffers.clear();
+        }
+        vulkan.release_staging_many(self.staging.drain(..));
+        self.retained.clear();
     }
 
     pub fn is_pending(&self) -> bool {
@@ -167,8 +250,7 @@ impl PendingGpuSubmit {
 
     /// Recycle command buffers and return staging to the pool after the fence has signaled.
     fn recycle(&mut self, vulkan: &mut VulkanContext) {
-        vulkan.release_command_buffers(self.command_buffers.drain(..));
-        vulkan.release_staging_many(self.staging.drain(..));
+        self.release_resources(vulkan);
         let _ = self.fence.take();
     }
 
@@ -183,10 +265,9 @@ impl PendingGpuSubmit {
                 if crate::gpu_error::classify_gpu_error(&error)
                     != crate::gpu_error::PresentFailureClass::DeviceLost
                 {
-                    let _ = vulkan.device().wait_idle();
+                    let _ = unsafe { fence.device_handle().device_wait_idle() };
                 }
-                vulkan.release_command_buffers(self.command_buffers.drain(..));
-                vulkan.release_staging_many(self.staging.drain(..));
+                self.release_resources(vulkan);
                 return Err(error);
             }
         }
@@ -217,9 +298,8 @@ impl PendingGpuSubmit {
 
 impl Drop for PendingGpuSubmit {
     fn drop(&mut self) {
-        // Staging buffers and the fence must outlive GPU use. Callers should
-        // recycle via wait()/try_complete(); this is a safety net against UAF
-        // when a ScanoutBuffer/slot is dropped with work still in flight.
+        // Staging buffers, retained images/framebuffers and the fence must outlive
+        // GPU use; `retained` drops after this body, i.e. after the fence wait.
         if let Some(fence) = self.fence.take() {
             if let Err(err) = fence.wait_default() {
                 // Avoid wait_idle spam when the device is already gone.
@@ -1498,10 +1578,12 @@ fn release_dmabufs_after_sample(
 pub fn copy_scanout_frame(
     vulkan: &mut VulkanContext,
     batch: &mut GpuWorkBatch,
-    src: &DmaBufImage,
-    dst: &DmaBufImage,
+    src: &Rc<DmaBufImage>,
+    dst: &Rc<DmaBufImage>,
     dst_was_fresh: bool,
 ) -> anyhow::Result<()> {
+    batch.retain_image(vulkan, src)?;
+    batch.retain_image(vulkan, dst)?;
     let command_buffer = batch.ensure_recording(vulkan)?;
     let device = vulkan.device();
     let extent = src.extent();
@@ -1615,8 +1697,8 @@ pub fn composite_to_scanout(
     compositor: &GpuCompositor,
     cache: &SurfaceTextureCache,
     render_pass: &RenderPass,
-    scanout_image: &DmaBufImage,
-    framebuffer: &Framebuffer,
+    scanout_image: &Rc<DmaBufImage>,
+    framebuffer: &Rc<Framebuffer>,
     scanout_old_layout: vk::ImageLayout,
     output_width: u32,
     output_height: u32,
@@ -1632,6 +1714,8 @@ pub fn composite_to_scanout(
     pointer_x: i32,
     pointer_y: i32,
 ) -> anyhow::Result<()> {
+    batch.retain_image(vulkan, scanout_image)?;
+    batch.retain_framebuffer(vulkan, framebuffer)?;
     let clear_value = vk::ClearValue {
         color: vk::ClearColorValue {
             float32: clear_color,
@@ -1719,8 +1803,8 @@ pub fn composite_layers_to_image(
     compositor: &GpuCompositor,
     cache: &SurfaceTextureCache,
     render_pass: &RenderPass,
-    image: &DmaBufImage,
-    framebuffer: &Framebuffer,
+    image: &Rc<DmaBufImage>,
+    framebuffer: &Rc<Framebuffer>,
     image_old_layout: vk::ImageLayout,
     output_width: u32,
     output_height: u32,
@@ -1732,6 +1816,8 @@ pub fn composite_layers_to_image(
     pointer_y: i32,
     linear_filter: bool,
 ) -> anyhow::Result<()> {
+    batch.retain_image(vulkan, image)?;
+    batch.retain_framebuffer(vulkan, framebuffer)?;
     let device = vulkan.device();
 
     let clear_value = vk::ClearValue {
@@ -1809,8 +1895,8 @@ pub fn overlay_cursor_on_image(
     compositor: &GpuCompositor,
     cache: &SurfaceTextureCache,
     render_pass_load: &RenderPass,
-    image: &DmaBufImage,
-    framebuffer: &Framebuffer,
+    image: &Rc<DmaBufImage>,
+    framebuffer: &Rc<Framebuffer>,
     output_width: u32,
     output_height: u32,
     cursor: CursorDraw<'_>,
@@ -1820,6 +1906,8 @@ pub fn overlay_cursor_on_image(
     if matches!(cursor, CursorDraw::Hidden) {
         return Ok(());
     }
+    batch.retain_image(vulkan, image)?;
+    batch.retain_framebuffer(vulkan, framebuffer)?;
 
     let command_buffer = batch.recording_buffer()?;
     let device = vulkan.device();
@@ -2808,8 +2896,8 @@ fn write_texture_descriptor(
 pub fn blit_image_region(
     vulkan: &mut VulkanContext,
     batch: &mut GpuWorkBatch,
-    src: &DmaBufImage,
-    dst: &DmaBufImage,
+    src: &Rc<DmaBufImage>,
+    dst: &Rc<DmaBufImage>,
     src_x: u32,
     src_y: u32,
     src_w: u32,
@@ -2821,6 +2909,8 @@ pub fn blit_image_region(
     dst_was_undefined: bool,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(src_w > 0 && src_h > 0 && dst_w > 0 && dst_h > 0, "blit sizes must be positive");
+    batch.retain_image(vulkan, src)?;
+    batch.retain_image(vulkan, dst)?;
     let src_extent = src.extent();
     let dst_extent = dst.extent();
     anyhow::ensure!(
@@ -2971,10 +3061,11 @@ pub fn blit_image_region(
 pub fn clear_dma_image_color(
     vulkan: &mut VulkanContext,
     batch: &mut GpuWorkBatch,
-    image: &DmaBufImage,
+    image: &Rc<DmaBufImage>,
     was_undefined: bool,
     color: [f32; 4],
 ) -> anyhow::Result<()> {
+    batch.retain_image(vulkan, image)?;
     let command_buffer = batch.ensure_recording(vulkan)?;
     let device = vulkan.device();
     let old_layout = if was_undefined {
