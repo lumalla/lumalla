@@ -24,6 +24,8 @@ pub struct Device {
     graphics_queue: vk::Queue,
     /// The graphics queue family index
     graphics_queue_family: u32,
+    /// Queue family that client DMA-BUFs are acquired from and released to.
+    dmabuf_queue_family: u32,
 }
 
 impl Device {
@@ -80,6 +82,7 @@ impl Device {
             ash::khr::external_memory::NAME,
             ash::khr::external_semaphore::NAME,
             ash::khr::external_semaphore_fd::NAME,
+            ash::ext::queue_family_foreign::NAME,
         ];
 
         for &ext in optional_extensions {
@@ -94,6 +97,15 @@ impl Device {
         for &ext in required_extensions {
             debug!("Enabling required device extension: {:?}", ext);
         }
+
+        // EXTERNAL only covers producers on the same device and driver; clients may
+        // render with anything, which only FOREIGN covers.
+        let dmabuf_queue_family =
+            if extensions_to_enable.contains(&ash::ext::queue_family_foreign::NAME) {
+                vk::QUEUE_FAMILY_FOREIGN_EXT
+            } else {
+                vk::QUEUE_FAMILY_EXTERNAL
+            };
 
         let extension_ptrs: Vec<*const i8> = extensions_to_enable
             .iter()
@@ -138,6 +150,7 @@ impl Device {
             image_drm_format_modifier,
             graphics_queue,
             graphics_queue_family,
+            dmabuf_queue_family,
         })
     }
 
@@ -174,6 +187,12 @@ impl Device {
     /// Returns the graphics queue family index.
     pub fn graphics_queue_family(&self) -> u32 {
         self.graphics_queue_family
+    }
+
+    /// Queue family for ownership transfers of client DMA-BUFs:
+    /// `QUEUE_FAMILY_FOREIGN_EXT` when supported, else `QUEUE_FAMILY_EXTERNAL`.
+    pub fn dmabuf_queue_family(&self) -> u32 {
+        self.dmabuf_queue_family
     }
 
     /// Waits for the device to become idle.

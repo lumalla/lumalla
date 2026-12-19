@@ -624,7 +624,7 @@ pub struct SurfaceTextureCache {
     in_flight_epochs: Rc<RefCell<HashSet<u64>>>,
     next_submit_epoch: u64,
     /// DMA-BUF images acquired for sampling in the current GPU work batch.
-    /// Released back to `QUEUE_FAMILY_EXTERNAL` after composite (before submit).
+    /// Released back to the client's queue family after composite (before submit).
     acquired_dmabufs: Vec<vk::Image>,
 }
 
@@ -1047,7 +1047,7 @@ impl SurfaceTextureCache {
                     TextureBacking::Shm(_) => anyhow::bail!("Expected DMA-BUF backing"),
                 }
             };
-            self.acquire_dmabuf_image(vulkan, batch, image, false)?;
+            self.acquire_dmabuf_image(vulkan, batch, image)?;
             return Ok(());
         }
 
@@ -1067,7 +1067,7 @@ impl SurfaceTextureCache {
                         TextureBacking::Shm(_) => anyhow::bail!("Expected DMA-BUF backing"),
                     }
                 };
-                self.acquire_dmabuf_image(vulkan, batch, image, false)?;
+                self.acquire_dmabuf_image(vulkan, batch, image)?;
                 return Ok(());
             }
             self.retire(cached);
@@ -1087,7 +1087,7 @@ impl SurfaceTextureCache {
             dmabuf.offset as u64,
             stride,
         )?;
-        self.acquire_dmabuf_image(vulkan, batch, imported.image(), true)?;
+        self.acquire_dmabuf_image(vulkan, batch, imported.image())?;
 
         let (descriptor_set, descriptor_set_linear) =
             alloc_texture_descriptors(vulkan.device(), compositor, imported.view())?;
@@ -1307,7 +1307,7 @@ impl SurfaceTextureCache {
                 TextureBacking::Shm(_) => return Ok(()),
             }
         };
-        self.acquire_dmabuf_image(vulkan, batch, image, false)
+        self.acquire_dmabuf_image(vulkan, batch, image)
     }
 
     fn acquire_dmabuf_image(
@@ -1315,17 +1315,16 @@ impl SurfaceTextureCache {
         vulkan: &mut VulkanContext,
         batch: &mut GpuWorkBatch,
         image: vk::Image,
-        first_import: bool,
     ) -> anyhow::Result<()> {
         if self.acquired_dmabufs.contains(&image) {
             return Ok(());
         }
-        acquire_dmabuf_for_sample(vulkan, batch, image, first_import)?;
+        acquire_dmabuf_for_sample(vulkan, batch, image)?;
         self.acquired_dmabufs.push(image);
         Ok(())
     }
 
-    /// Release every DMA-BUF acquired for this batch back to `QUEUE_FAMILY_EXTERNAL`.
+    /// Release every DMA-BUF acquired for this batch back to the client's queue family.
     ///
     /// Must run after compositing (so fragment reads complete) and before submit.
     /// Dropping the batch without this is safe only when the command buffer is abandoned.
@@ -1427,20 +1426,19 @@ fn acquire_dmabuf_for_sample(
     vulkan: &mut VulkanContext,
     batch: &mut GpuWorkBatch,
     image: vk::Image,
-    _first_import: bool,
 ) -> anyhow::Result<()> {
     let command_buffer = batch.ensure_recording(vulkan)?;
     let device = vulkan.device();
     let graphics_family = device.graphics_queue_family();
-    // Always acquire from EXTERNAL. UNDEFINED is required on first import and also
-    // correct on reuse: the exporter may have rewritten the buffer since we last
-    // released ownership, so prior layout knowledge is not reliable.
+    // The client's buffer is in GENERAL, both on first import and after we released
+    // it. Acquiring from UNDEFINED would let the driver discard its contents (e.g.
+    // reinitialize compression metadata).
     let barrier = vk::ImageMemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::empty())
         .dst_access_mask(vk::AccessFlags::SHADER_READ)
-        .old_layout(vk::ImageLayout::UNDEFINED)
+        .old_layout(vk::ImageLayout::GENERAL)
         .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-        .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+        .src_queue_family_index(device.dmabuf_queue_family())
         .dst_queue_family_index(graphics_family)
         .image(image)
         .subresource_range(color_subresource_range());
@@ -1477,9 +1475,9 @@ fn release_dmabufs_after_sample(
                 .src_access_mask(vk::AccessFlags::SHADER_READ)
                 .dst_access_mask(vk::AccessFlags::empty())
                 .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .new_layout(vk::ImageLayout::GENERAL)
                 .src_queue_family_index(graphics_family)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                .dst_queue_family_index(device.dmabuf_queue_family())
                 .image(image)
                 .subresource_range(color_subresource_range())
         })
