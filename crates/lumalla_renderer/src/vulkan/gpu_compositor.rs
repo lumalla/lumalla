@@ -2797,6 +2797,9 @@ fn write_texture_descriptor(
 ///
 /// Downscales with linear filtering so MemFd screencast previews stay readable;
 /// 1:1 and upscales keep nearest to avoid softening crisp content.
+///
+/// `src` stays in `GENERAL` because it may be the live KMS front buffer (see
+/// [`copy_scanout_frame`]).
 pub fn blit_image_region(
     vulkan: &mut VulkanContext,
     batch: &mut GpuWorkBatch,
@@ -2840,7 +2843,7 @@ pub fn blit_image_region(
         .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
         .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
         .old_layout(vk::ImageLayout::GENERAL)
-        .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+        .new_layout(vk::ImageLayout::GENERAL)
         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .image(src.image())
@@ -2918,7 +2921,7 @@ pub fn blit_image_region(
         device.handle().cmd_blit_image(
             command_buffer,
             src.image(),
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::ImageLayout::GENERAL,
             dst.image(),
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             &regions,
@@ -2929,7 +2932,7 @@ pub fn blit_image_region(
     let src_back = vk::ImageMemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::TRANSFER_READ)
         .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-        .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+        .old_layout(vk::ImageLayout::GENERAL)
         .new_layout(vk::ImageLayout::GENERAL)
         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)

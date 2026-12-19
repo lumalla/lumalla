@@ -10,6 +10,9 @@ use super::{
 };
 
 /// Downloads a rectangular region from a scanout image as tightly packed BGRA8 bytes.
+///
+/// The image stays in `GENERAL` because it may be the live KMS front buffer (see
+/// [`super::copy_scanout_frame`]).
 pub fn download_bgra_region(
     vulkan: &VulkanContext,
     image: &DmaBufImage,
@@ -46,7 +49,7 @@ pub fn download_bgra_region(
             .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
             .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
             .old_layout(vk::ImageLayout::GENERAL)
-            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .new_layout(vk::ImageLayout::GENERAL)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .image(image.image())
@@ -87,7 +90,7 @@ pub fn download_bgra_region(
             device.handle().cmd_copy_image_to_buffer(
                 cb,
                 image.image(),
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::GENERAL,
                 staging.buffer,
                 &[region],
             );
@@ -96,7 +99,7 @@ pub fn download_bgra_region(
         let back = vk::ImageMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_READ)
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-            .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .old_layout(vk::ImageLayout::GENERAL)
             .new_layout(vk::ImageLayout::GENERAL)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
